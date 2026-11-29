@@ -1,0 +1,595 @@
+module raven_message
+  targets server
+  trust none
+
+use raven_limits.max_attachments_count;
+use raven_limits.max_body_bytes;
+use raven_limits.max_envelope_bytes;
+use raven_limits.max_recipients_count;
+use raven_limits.max_single_attachment_bytes;
+use raven_limits.max_total_attachments_bytes;
+use raven_rfc5322.has_injection_control_char;
+use raven_rfc5322.validate_email_address;
+use raven_rfc5322.validate_subject;
+
+// ADR 0071 決定 2: メールメッセージデータ型と上限検証
+
+pub struct Attachment {
+  name: String,
+  content_type: String,
+  data_base64: String,
+}
+
+impl Attachment {
+  pub fn new(name: String, content_type: String, data_base64: String) -> Attachment
+    intent "添付ファイル構造体を構築する"
+    requires none
+    ensures none
+    effects none
+  {
+    return Attachment { name: name, content_type: content_type, data_base64: data_base64 };
+  }
+
+  pub fn byte_len(self: &Attachment) -> Int
+    intent "添付データのバイト長を取得する"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.data_base64.byte_len();
+  }
+}
+
+pub struct EmailMessage {
+  from: String,
+  to: List<String>,
+  cc: List<String>,
+  bcc: List<String>,
+  reply_to: Option<String>,
+  subject: String,
+  text_body: Option<String>,
+  html_body: Option<String>,
+  attachments: List<Attachment>,
+}
+
+impl EmailMessage {
+  pub fn new(from: String, subject: String) -> EmailMessage
+    intent "基本項目から空の宛先・本文のメールメッセージを初期化する"
+    requires none
+    ensures none
+    effects none
+  {
+    return EmailMessage { from: from, to: List.new(), cc: List.new(), bcc: List.new(), reply_to: None, subject: subject, text_body: None, html_body: None, attachments: List.new() };
+  }
+
+  pub fn add_to(self: &mut EmailMessage, recipient: String)
+    intent "To 宛先を追加する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.to.push(recipient);
+  }
+
+  pub fn add_cc(self: &mut EmailMessage, recipient: String)
+    intent "Cc 宛先を追加する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.cc.push(recipient);
+  }
+
+  pub fn add_bcc(self: &mut EmailMessage, recipient: String)
+    intent "Bcc 宛先を追加する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.bcc.push(recipient);
+  }
+
+  pub fn set_reply_to(self: &mut EmailMessage, reply_to: String)
+    intent "返信先アドレスを設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.reply_to = Some(reply_to);
+  }
+
+  pub fn set_text_body(self: &mut EmailMessage, body: String)
+    intent "プレーンテキスト本文を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.text_body = Some(body);
+  }
+
+  pub fn set_html_body(self: &mut EmailMessage, body: String)
+    intent "HTML 本文を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.html_body = Some(body);
+  }
+
+  pub fn add_attachment(self: &mut EmailMessage, attachment: Attachment)
+    intent "添付ファイルを追加する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.attachments.push(attachment);
+  }
+
+  pub fn total_recipients_count(self: &EmailMessage) -> Int
+    intent "To, Cc, Bcc の全宛先合計数を計算する"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.to.len() + self.cc.len() + self.bcc.len();
+  }
+
+  pub fn all_recipients(self: &EmailMessage) -> List<String>
+    intent "SMTP RCPT TO 用に全宛先（To + Cc + Bcc）のリストを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut list = List.new();
+    let mut i = 0;
+    while i < self.to.len() {
+      match self.to.get(i) {
+        Some(addr) => {
+          list.push(addr.clone());
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+    let mut j = 0;
+    while j < self.cc.len() {
+      match self.cc.get(j) {
+        Some(addr) => {
+          list.push(addr.clone());
+        }
+        None => {}
+      }
+      j = j + 1;
+    }
+    let mut k = 0;
+    while k < self.bcc.len() {
+      match self.bcc.get(k) {
+        Some(addr) => {
+          list.push(addr.clone());
+        }
+        None => {}
+      }
+      k = k + 1;
+    }
+    return list;
+  }
+}
+
+pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
+  intent "メールメッセージの全項目および ADR 0071 決定 2 の資源上限を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 差出人アドレスの検証
+  match validate_email_address(&msg.from) {
+    Ok(_) => {}
+    Err(_) => {
+      return Err("Invalid 'From' email address");
+    }
+  }
+
+  // 2. 宛先数の合計検証 (1 <= count <= 50)
+  let total_rcpt = msg.total_recipients_count();
+  if total_rcpt == 0 {
+    return Err("No recipients specified (at least one To, Cc, or Bcc required)");
+  }
+  if total_rcpt > max_recipients_count() {
+    return Err("Recipients count exceeds maximum of 50");
+  }
+
+  // 3. 全宛先アドレスの RFC 5322 検証
+  let mut i = 0;
+  while i < msg.to.len() {
+    match msg.to.get(i) {
+      Some(addr) => {
+        match validate_email_address(&addr) {
+          Ok(_) => {}
+          Err(_) => {
+            return Err("Invalid 'To' email address");
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  let mut j = 0;
+  while j < msg.cc.len() {
+    match msg.cc.get(j) {
+      Some(addr) => {
+        match validate_email_address(&addr) {
+          Ok(_) => {}
+          Err(_) => {
+            return Err("Invalid 'Cc' email address");
+          }
+        }
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+
+  let mut k = 0;
+  while k < msg.bcc.len() {
+    match msg.bcc.get(k) {
+      Some(addr) => {
+        match validate_email_address(&addr) {
+          Ok(_) => {}
+          Err(_) => {
+            return Err("Invalid 'Bcc' email address");
+          }
+        }
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+
+  match msg.reply_to {
+    Some(r) => {
+      match validate_email_address(&r) {
+        Ok(_) => {}
+        Err(_) => {
+          return Err("Invalid 'Reply-To' email address");
+        }
+      }
+    }
+    None => {}
+  }
+
+  // 4. 件名の検証
+  match validate_subject(&msg.subject) {
+    Ok(_) => {}
+    Err(_) => {
+      return Err("Invalid subject line");
+    }
+  }
+
+  // 5. 本文の検証（テキスト・HTML どちらか必須、合計 256 KiB 上限）
+  let text_len = match msg.text_body {
+    Some(t) => t.byte_len(),
+    None => 0,
+  };
+  let html_len = match msg.html_body {
+    Some(h) => h.byte_len(),
+    None => 0,
+  };
+
+  if text_len == 0 && html_len == 0 {
+    return Err("Message body is empty (text_body or html_body required)");
+  }
+
+  let total_body_len = text_len + html_len;
+  if total_body_len > max_body_bytes() {
+    return Err("Total body size exceeds limit of 256 KiB");
+  }
+
+  // 6. 添付ファイルの検証（最大5個、1個最大256KiB、合計最大512KiB）
+  let att_count = msg.attachments.len();
+  if att_count > max_attachments_count() {
+    return Err("Attachments count exceeds limit of 5");
+  }
+
+  let mut total_att_bytes = 0;
+  let mut ai = 0;
+  while ai < att_count {
+    match msg.attachments.get(ai) {
+      Some(att) => {
+        let name_bytes = att.name.as_bytes();
+        match has_injection_control_char(&name_bytes) {
+          Some(_) => {
+            return Err("Attachment name contains invalid control characters");
+          }
+          None => {}
+        }
+        let ct_bytes = att.content_type.as_bytes();
+        match has_injection_control_char(&ct_bytes) {
+          Some(_) => {
+            return Err("Attachment content_type contains invalid control characters");
+          }
+          None => {}
+        }
+        let single_len = att.byte_len();
+        if single_len > max_single_attachment_bytes() {
+          return Err("Single attachment exceeds limit of 256 KiB");
+        }
+        total_att_bytes = total_att_bytes + single_len;
+      }
+      None => {}
+    }
+    ai = ai + 1;
+  }
+
+  if total_att_bytes > max_total_attachments_bytes() {
+    return Err("Total attachments size exceeds limit of 512 KiB");
+  }
+
+  // 7. 封筒全体の概算サイズ上限（768 KiB）
+  let mut envelope_bytes = msg.from.byte_len() + msg.subject.byte_len() + total_body_len + total_att_bytes;
+  let mut ri = 0;
+  while ri < msg.to.len() {
+    match msg.to.get(ri) {
+      Some(addr) => {
+        envelope_bytes = envelope_bytes + addr.byte_len();
+      }
+      None => {}
+    }
+    ri = ri + 1;
+  }
+  let mut rj = 0;
+  while rj < msg.cc.len() {
+    match msg.cc.get(rj) {
+      Some(addr) => {
+        envelope_bytes = envelope_bytes + addr.byte_len();
+      }
+      None => {}
+    }
+    rj = rj + 1;
+  }
+  let mut rk = 0;
+  while rk < msg.bcc.len() {
+    match msg.bcc.get(rk) {
+      Some(addr) => {
+        envelope_bytes = envelope_bytes + addr.byte_len();
+      }
+      None => {}
+    }
+    rk = rk + 1;
+  }
+
+  if envelope_bytes > max_envelope_bytes() {
+    return Err("Total envelope size exceeds limit of 768 KiB");
+  }
+
+  return Ok(true);
+}
+
+// -----------------------------------------------------------------------------
+// RFC 5322 MIME ペイロード生成（SMTP DATA 用）
+// -----------------------------------------------------------------------------
+
+fn push_joined_addresses(out: &mut Bytes, header: &String, list: &List<String>)
+  intent "アドレスリストをカンマ区切りのヘッダー行として出力する"
+  requires none
+  ensures none
+  effects none
+{
+  if list.len() == 0 {
+    return;
+  }
+  out.extend(&header.as_bytes());
+  out.extend(&": ".as_bytes());
+  let mut i = 0;
+  while i < list.len() {
+    match list.get(i) {
+      Some(addr) => {
+        if i > 0 {
+          out.extend(&", ".as_bytes());
+        }
+        out.extend(&addr.as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.extend(&"\r\n".as_bytes());
+}
+
+pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id: &String) -> Bytes
+  intent "RFC 5322 / MIME 形式でメールデータ（ヘッダーおよび本文・添付）を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+
+  // 1. 標準ヘッダー行
+  out.extend(&"From: ".as_bytes());
+  out.extend(&msg.from.as_bytes());
+  out.extend(&"\r\n".as_bytes());
+
+  push_joined_addresses(&mut out, &"To", &msg.to);
+  push_joined_addresses(&mut out, &"Cc", &msg.cc);
+  // 注意: Bcc は RFC 5321/5322 の慣行に従い DATA ペイロードには含めず RCPT TO のみで伝送する
+
+  match msg.reply_to {
+    Some(r) => {
+      out.extend(&"Reply-To: ".as_bytes());
+      out.extend(&r.as_bytes());
+      out.extend(&"\r\n".as_bytes());
+    }
+    None => {}
+  }
+
+  out.extend(&"Subject: ".as_bytes());
+  out.extend(&msg.subject.as_bytes());
+  out.extend(&"\r\n".as_bytes());
+
+  out.extend(&"Date: ".as_bytes());
+  out.extend(&date_str.as_bytes());
+  out.extend(&"\r\n".as_bytes());
+
+  out.extend(&"Message-ID: ".as_bytes());
+  out.extend(&message_id.as_bytes());
+  out.extend(&"\r\n".as_bytes());
+
+  out.extend(&"MIME-Version: 1.0\r\n".as_bytes());
+
+  let att_len = msg.attachments.len();
+  let mixed_boundary = "----=_Raven_Part_Mixed_Boundary_987654321";
+  let alt_boundary = "----=_Raven_Part_Alt_Boundary_123456789";
+
+  if att_len > 0 {
+    // 添付あり: multipart/mixed
+    out.extend(&"Content-Type: multipart/mixed; boundary=\"".as_bytes());
+    out.extend(&mixed_boundary.as_bytes());
+    out.extend(&"\"\r\n\r\n".as_bytes());
+
+    // 本文部パート
+    out.extend(&"--".as_bytes());
+    out.extend(&mixed_boundary.as_bytes());
+    out.extend(&"\r\n".as_bytes());
+
+    match msg.html_body {
+      Some(h) => {
+        match msg.text_body {
+          Some(t) => {
+            // text と html の両方がある場合は内部で multipart/alternative
+            out.extend(&"Content-Type: multipart/alternative; boundary=\"".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"\"\r\n\r\n".as_bytes());
+
+            out.extend(&"--".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&t.as_bytes());
+            out.extend(&"\r\n--".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&h.as_bytes());
+            out.extend(&"\r\n--".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"--\r\n".as_bytes());
+          }
+          None => {
+            out.extend(&"Content-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&h.as_bytes());
+            out.extend(&"\r\n".as_bytes());
+          }
+        }
+      }
+      None => {
+        match msg.text_body {
+          Some(t) => {
+            out.extend(&"Content-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&t.as_bytes());
+            out.extend(&"\r\n".as_bytes());
+          }
+          None => {}
+        }
+      }
+    }
+
+    // 添付ファイル部パート
+    let mut ai = 0;
+    while ai < att_len {
+      match msg.attachments.get(ai) {
+        Some(att) => {
+          out.extend(&"--".as_bytes());
+          out.extend(&mixed_boundary.as_bytes());
+          out.extend(&"\r\nContent-Type: ".as_bytes());
+          out.extend(&att.content_type.as_bytes());
+          out.extend(&"; name=\"".as_bytes());
+          out.extend(&att.name.as_bytes());
+          out.extend(&"\"\r\nContent-Disposition: attachment; filename=\"".as_bytes());
+          out.extend(&att.name.as_bytes());
+          out.extend(&"\"\r\nContent-Transfer-Encoding: base64\r\n\r\n".as_bytes());
+          out.extend(&att.data_base64.as_bytes());
+          out.extend(&"\r\n".as_bytes());
+        }
+        None => {}
+      }
+      ai = ai + 1;
+    }
+
+    out.extend(&"--".as_bytes());
+    out.extend(&mixed_boundary.as_bytes());
+    out.extend(&"--\r\n".as_bytes());
+  } else {
+    // 添付なし
+    match msg.html_body {
+      Some(h) => {
+        match msg.text_body {
+          Some(t) => {
+            out.extend(&"Content-Type: multipart/alternative; boundary=\"".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"\"\r\n\r\n".as_bytes());
+
+            out.extend(&"--".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&t.as_bytes());
+            out.extend(&"\r\n--".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&h.as_bytes());
+            out.extend(&"\r\n--".as_bytes());
+            out.extend(&alt_boundary.as_bytes());
+            out.extend(&"--\r\n".as_bytes());
+          }
+          None => {
+            out.extend(&"Content-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&h.as_bytes());
+            out.extend(&"\r\n".as_bytes());
+          }
+        }
+      }
+      None => {
+        match msg.text_body {
+          Some(t) => {
+            out.extend(&"Content-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
+            out.extend(&t.as_bytes());
+            out.extend(&"\r\n".as_bytes());
+          }
+          None => {}
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+pub fn dot_stuff(data: &Bytes) -> Bytes
+  intent "RFC 5321 §4.5.2 に従い、行頭のピリオド '.' を '..' に置換（dot-stuffing）する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let len = data.byte_len();
+  let mut is_line_start = true;
+  let mut i = 0;
+
+  while i < len {
+    match data.get(i) {
+      Some(b) => {
+        if is_line_start && b == 46 {  // '.'
+          out.push(46);  // 連続して '.' を追加
+        }
+        out.push(b);
+        if b == 10 {  // '\n'
+          is_line_start = true;
+        } else {
+          is_line_start = false;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  return out;
+}

@@ -1,0 +1,95 @@
+module raven_limits
+  targets server
+  trust none
+
+// ADR 0071 決定 2（送信の契約と資源上限）
+
+pub fn max_recipients_count() -> Int
+  intent "1回の送信依頼における宛先（To / Cc / Bcc 合計）の最大数（50件）"
+  requires none
+  ensures none
+  effects none
+{
+  return 50;
+}
+
+pub fn max_email_address_len() -> Int
+  intent "メールアドレスの最大文字数（RFC 5321 準拠の 254 文字）"
+  requires none
+  ensures none
+  effects none
+{
+  return 254;
+}
+
+pub fn max_subject_len() -> Int
+  intent "件名（Subject）の最大文字数（256 文字）"
+  requires none
+  ensures none
+  effects none
+{
+  return 256;
+}
+
+pub fn max_subject_bytes() -> Int
+  intent "件名（Subject）の最大バイト数（1 KiB = 1024 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return 1024;
+}
+
+pub fn max_body_bytes() -> Int
+  intent "本文（テキスト・HTML 合計）の最大バイト数（256 KiB = 262144 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return 262144;
+}
+
+pub fn max_attachments_count() -> Int
+  intent "添付ファイルの最大個数（5 個）"
+  requires none
+  ensures none
+  effects none
+{
+  return 5;
+}
+
+pub fn max_single_attachment_bytes() -> Int
+  intent "添付ファイル1個あたりの最大バイト数（256 KiB = 262144 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return 262144;
+}
+
+pub fn max_total_attachments_bytes() -> Int
+  intent "添付ファイル全体の合計最大バイト数（512 KiB = 524288 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return 524288;
+}
+
+pub fn max_envelope_bytes() -> Int
+  intent "送信封筒全体の最大バイト数（768 KiB = 786432 バイト）"
+  requires none
+  ensures none
+  effects none
+{
+  return 786432;
+}
+
+pub fn default_smtp_timeout_seconds() -> Int
+  intent "SMTP 通信の既定タイムアウト秒数（15 秒）"
+  requires none
+  ensures none
+  effects none
+{
+  return 15;
+}

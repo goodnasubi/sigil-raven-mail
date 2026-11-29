@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+sigil_sha=7b34fae86e95624e26fb86a4d3c77a0af54a9de6
+rust_version=1.100.0
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+fetch_pinned() {
+  local url=$1 sha=$2 dir=$3
+  git init -q "$dir"
+  git -C "$dir" fetch --no-tags --depth=1 "$url" "$sha"
+  git -C "$dir" checkout --detach FETCH_HEAD
+  test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+  test -z "$(git -C "$dir" status --porcelain --untracked-files=all)"
+}
+
+sigil_root=${SIGIL_SOURCE:-""}
+if [[ -z "$sigil_root" ]]; then
+  if [[ -d "/home/hatch/workspace/sigil" && "$(git -C /home/hatch/workspace/sigil rev-parse HEAD)" = "$sigil_sha" ]]; then
+    sigil_root="/home/hatch/workspace/sigil"
+  else
+    sigil_root="$scratch/sigil"
+    fetch_pinned https://github.com/goodnasubi/sigil.git "$sigil_sha" "$sigil_root"
+  fi
+fi
+
+test "$(git -C "$sigil_root" rev-parse HEAD)" = "$sigil_sha"
+
+cargo_target=${CARGO_TARGET_DIR:-target}
+if [[ ! -x "$sigil_root/$cargo_target/release/sigil" ]]; then
+  cd "$sigil_root"
+  rustup toolchain install "$rust_version" --profile minimal --component rustfmt --component clippy
+  cargo +"$rust_version" fmt --check
+  cargo +"$rust_version" clippy --locked --all-targets -- -D warnings
+  cargo +"$rust_version" build --locked --release --bin sigil
+fi
+sigil="$sigil_root/$cargo_target/release/sigil"
+
+root="$scratch/root"
+mkdir -p "$root"
+cp "$repo_root"/sigil/*.sigil "$root/"
+cp "$repo_root/Sigil.toml" "$root/"
+
+"$sigil" fmt --check "$repo_root"/sigil/*.sigil
+
+run_entry() {
+  local entry=$1 label=$2 evaluator native
+  "$sigil" check --root "$root" "$root/$entry.sigil"
+  evaluator=$("$sigil" run --root "$root" "$root/$entry.sigil" main | tail -n 1)
+  if [[ "$evaluator" != 0 ]]; then
+    printf '%s: evaluator test failed (%s)\n' "$label" "$evaluator" >&2
+    exit 1
+  fi
+  "$sigil" build --root "$root" "$root/$entry.sigil" main -o "$scratch/$entry"
+  native=$("$scratch/$entry" | tail -n 1)
+  if [[ "$native" != 0 ]]; then
+    printf '%s: native test failed (%s)\n' "$label" "$native" >&2
+    exit 1
+  fi
+  printf '%s: evaluator and native tests passed.\n' "$label"
+}
+
+run_entry stage1_core_test "Stage 1 email types and SMTP client core"
+
+# 実 TCP ソケット統合テスト（ループバックモックサーバー）
+port_file="$scratch/mock_port.txt"
+python3 "$repo_root/tests/mock_smtp_server.py" "$port_file" &
+server_pid=$!
+while [[ ! -s "$port_file" ]]; do
+  sleep 0.05
+done
+
+"$sigil" check --root "$root" "$root/stage1_tcp_test.sigil"
+"$sigil" build --root "$root" "$root/stage1_tcp_test.sigil" main -o "$scratch/stage1_tcp_test"
+
+cp "$port_file" /tmp/sigil_raven_mock_port.txt
+tcp_res=$("$scratch/stage1_tcp_test" | tail -n 1)
+rm -f /tmp/sigil_raven_mock_port.txt
+wait "$server_pid" || true
+
+if [[ "$tcp_res" != 0 ]]; then
+  printf 'Stage 1 TCP live test failed (%s)\n' "$tcp_res" >&2
+  exit 1
+fi
+printf 'Stage 1 TCP live test passed.\n'
