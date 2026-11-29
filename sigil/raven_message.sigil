@@ -351,8 +351,8 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
   while ai < att_count {
     match msg.attachments.get(ai) {
       Some(att) => {
-        if att.name.byte_len() > 1024 {
-          return Err("Attachment name exceeds maximum length of 1024 bytes");
+        if att.name.byte_len() > 255 {
+          return Err("Attachment name exceeds maximum length of 255 bytes");
         }
         let name_bytes = att.name.as_bytes();
         match has_injection_control_char(&name_bytes) {
@@ -370,6 +370,26 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
             return Err("Attachment content_type contains invalid control characters");
           }
           None => {}
+        }
+
+        // 直列化ヘッダー行が SMTP ワイヤ制限（CRLF 除き 998 オクテット）を超えないことを検証
+        let escaped_name = escape_mime_param(&att.name);
+        let ct_line_len = 23 + att.content_type.byte_len() + escaped_name.byte_len();
+        if ct_line_len > 998 {
+          return Err("Attachment Content-Type header exceeds wire limit of 998 octets");
+        }
+        let cd_line_len = 44 + escaped_name.byte_len();
+        if cd_line_len > 998 {
+          return Err("Attachment Content-Disposition header exceeds wire limit of 998 octets");
+        }
+        if has_non_ascii(&name_bytes) {
+          let rfc2231_name = encode_rfc2231_value(&att.name);
+          if 7 + rfc2231_name.byte_len() > 998 {
+            return Err("Attachment name* parameter exceeds wire limit of 998 octets");
+          }
+          if 11 + rfc2231_name.byte_len() > 998 {
+            return Err("Attachment filename* parameter exceeds wire limit of 998 octets");
+          }
         }
         let single_len = att.byte_len();
         if single_len > max_single_attachment_bytes() {
@@ -911,7 +931,7 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
           out.extend(&mixed_boundary.as_bytes());
           out.extend(&"\r\nContent-Type: ".as_bytes());
           out.extend(&att.content_type.as_bytes());
-          out.extend(&"; name=\"".as_bytes());
+          out.extend(&";\r\n name=\"".as_bytes());
           out.extend(&escaped_name);
           out.push(34);
           if has_non_ascii_name {
@@ -920,7 +940,7 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
             out.extend(&rfc2231_name);
           }
 
-          out.extend(&"\r\nContent-Disposition: attachment; filename=\"".as_bytes());
+          out.extend(&"\r\nContent-Disposition: attachment;\r\n filename=\"".as_bytes());
           out.extend(&escaped_name);
           out.push(34);
           if has_non_ascii_name {
