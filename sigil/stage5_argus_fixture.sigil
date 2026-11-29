@@ -1,0 +1,36 @@
+module stage5_argus_fixture
+  targets server
+  trust none
+
+use argus_receive.default_config;
+use argus_receive.listen_on;
+use argus_receive.open_hub;
+use argus_receive.serve;
+use argus_receive.share_hub;
+use argus_receive.with_listen;
+
+fn run() -> Option<Int>
+  intent "固定版の Argus 収集口をループバックに起動する。"
+  requires none
+  ensures none
+  effects clock, env, fs, net.server, task
+{
+  let args = env.args();
+  let dir = args.get(0)?.clone();
+  let port = args.get(1)?.parse_int().ok()?;
+  let config = with_listen(default_config(dir), "127.0.0.1", port);
+  let listener = listen_on(&config).ok()?;
+  let hub = share_hub(open_hub(config).ok()?);
+  return Some(serve(&listener, &hub));
+}
+
+pub fn main() -> Int
+  intent "収集口を起動し、失敗時に固定コードで終了する。"
+  requires none
+  ensures none
+  effects clock, env, fs, net.server, process, task
+{
+  let code = run().unwrap_or(1);
+  process.exit(code);
+  return code;
+}

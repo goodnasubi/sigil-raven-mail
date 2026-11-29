@@ -71,7 +71,7 @@ Raven の HTTP サーバーは `127.0.0.1` で待ち受けます。sigix の設�
 - Rune が発行した `Authorization: Bearer …` を ADR 0037 の検証器で検証します。対象 audience は `raven-mail` です。欠落・不正・期限切れ・他 audience のトークンは `401`、正しく認証された主体が許可リストに無い場合は `403` です。
 - 宛先 To / Cc / Bcc 合計が 50 件を超えるか、受信 JSON またはキュー投入用 JSON が 768 KiB を超える場合は `413` です。送信者・件名・本文・添付は既存のメッセージ検証を通し、不正な値は `400` を返します。sigix と Raven の HTTP 転送時の上限は 1 MiB です。Raven は JSON 解析前に受信 JSON の 768 KiB 上限を適用します。
 
-起動用のソースルートには Raven の `sigil/*.sigil`（試験用エントリを除く）、固定版の sigil-db の `db/` と Herald の `herald_queue.sigil`・`herald_persistence.sigil` を配置します。
+起動用のソースルートには Raven の `sigil/*.sigil`（試験用エントリを除く）、固定版の sigil-db の `db/`、Herald の `herald_queue.sigil`・`herald_persistence.sigil`、Argus の `argus_observe.sigil` を配置します。
 
 ```sh
 sigil build --raw-argv --root "$source_root" "$source_root/raven_http_server.sigil" main -o raven-http
@@ -83,13 +83,22 @@ sigil build --raw-argv --root "$source_root" "$source_root/raven_http_server.sig
 
 起動エラーは終了コード `2`（設定・永続ストア）または `3`（待受）、ワーカー停止は `4` です。同一プロセスがキューと送信記録の両方を所有し、ワーカー停止時は同じディレクトリで再起動します。
 
+### 第5段（Issue #10: 観測と配備条件）
+
+- 非同期の `POST /mail/send` は省略可能な `send_at`（UTC Unix 秒の整数）を受け付けます。将来の時刻は Herald の遅延投入に渡し、現在以前なら即時投入します。24 時間より先、整数以外の値（`null` を除く）、または `sync=true` と時刻の併用には `400` を返します。
+- Raven は `127.0.0.1:7490` の Argus 生 TCP 収集口へ、`component=sigil-raven-mail` の NDJSON を送ります。別ポートを使う場合は `RAVEN_ARGUS_PORT` を設定します。要求とワーカーは有界バッファへ記録し、専用タスクが送信します。ログは毎秒、累積メトリクスとゲージは10秒間隔で送出を試みます。バッファ満杯や送信失敗で受領を確認できなかったログは `raven_telemetry_dropped_total` に累積し、復旧後に送出します。
+- ログに宛先を付ける場合は `fields.recipient_sha256` に SHA-256 の16進表記だけを入れます。ログのイベント名は固定で、メールの内容、SMTP 応答文、資格情報は含みません。メトリクスの追加ラベルは固定の送信状態とヒストグラム境界です。
+- G2 の対象版と検証結果は [配備前記録](docs/pre-publish-record.md) にあります。
+
 | 使用する段 | 部品 | 固定コミット |
 |---|---|---|
-| 第1段〜第4段 | Sigil コンパイラと標準ライブラリ | `7b34fae86e95624e26fb86a4d3c77a0af54a9de6` |
-| 第2段〜第4段 | sigil-db | `9483e36f08c35bfc62b3beeb008a531887506037` |
-| 第3段・第4段 | sigil-herald-queue | `c02dd0db5c52d3f5fe455d975c9c11d824b4de42` |
-| 第4段 | sigil-rune-auth | `1aa36a7b571dd6ef1c211edb9514d6398c7d593d` |
-| 第4段 | sigix | `430b484b4f8d35f313a857974f7d1d63ad06cad3` |
+| 第1段〜第5段 | Sigil コンパイラと標準ライブラリ | `7b34fae86e95624e26fb86a4d3c77a0af54a9de6` |
+| 第2段〜第5段 | sigil-db | `9483e36f08c35bfc62b3beeb008a531887506037` |
+| 第3段〜第5段 | sigil-herald-queue | `c02dd0db5c52d3f5fe455d975c9c11d824b4de42` |
+| 第4段・第5段 | sigil-rune-auth | `1aa36a7b571dd6ef1c211edb9514d6398c7d593d` |
+| 第4段・第5段（回帰試験） | sigix | `430b484b4f8d35f313a857974f7d1d63ad06cad3` |
+
+| 第5段 | sigil-argus-observe | `113aeed4932d841d752d752e77dc767ed6b4c886` |
 
 ## テストの実行
 

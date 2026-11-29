@@ -20,6 +20,8 @@ use raven_records.schedule_retry;
 use raven_send.utc_seconds;
 use raven_smtp.SmtpAuthMechanism;
 use raven_smtp.SmtpConfig;
+use raven_telemetry.Event;
+use raven_telemetry.telemetry;
 use raven_worker.Relay;
 use raven_worker.Work;
 use raven_worker.reconcile_dead_letters;
@@ -120,14 +122,15 @@ fn live(dir: &String, mode: &String, port: Int) -> Result<Int, Int>
   intent "実 SMTP と永続 Herald を使い、結果確定と ACK/NACK およびクラッシュ後の再配送を確認する。"
   requires none
   ensures none
-  effects clock, fs, net.client, task.spawn, task.suspend
+  effects clock, fs, net.client, task
 {
   let now = utc_seconds().map_err(|error| 50)?;
   let mut queue = open_persistent(dir.as_bytes().concat(&"-herald".as_bytes()).to_string_utf8().unwrap_or(""), "stage3-queue-key".as_bytes(), now).map_err(|error| 51)?;
   let mut records = open_records(dir.clone(), "stage3-mail-keys".as_bytes()).map_err(|error| 52)?;
   let mut config = SmtpConfig.with_auth(SmtpAuthMechanism.Anonymous, false);
   config.set_timeout(3);
-  let relay = Relay.new("127.0.0.1", port, None, config);
+  let mut relay = Relay.new("127.0.0.1", port, None, config);
+  relay.telemetry = Some(telemetry().map_err(|error| 90)?);
   let mut id = 1;
   if mode != "recover" {
     let job = enqueue_job(&mut queue, now, payload(), 0, None).map_err(|error| 53)?;
@@ -149,6 +152,37 @@ fn live(dir: &String, mode: &String, port: Int) -> Result<Int, Int>
     }
   }
   let work = work_one(&mut queue, &mut records, &relay, 120).map_err(|error| 54)?;
+  if mode == "final-retry" {
+    match &relay.telemetry {
+      Some(sink) => {
+        let guard = sink.buffer.acquire().map_err(|error| 91)?;
+        let buffer = guard.get();
+        match buffer.entries {
+          Some(entries) => {
+            match entries.get(1) {
+              Some(entry) => {
+                match entry.event {
+                  Event.RetryExhausted => {}
+                  _ => {
+                    return Ok(92);
+                  }
+                }
+              }
+              None => {
+                return Ok(93);
+              }
+            }
+          }
+          None => {
+            return Ok(94);
+          }
+        }
+      }
+      None => {
+        return Ok(95);
+      }
+    }
+  }
   match work {
     Work.RetryScheduled => {
       if mode != "transient" {
@@ -266,7 +300,7 @@ pub fn main() -> Int
   intent "再配送耐性試験を実行し、失敗箇所を番号で返す。"
   requires none
   ensures none
-  effects clock, env, fs, net.client, task.spawn, task.suspend
+  effects clock, env, fs, net.client, task
 {
   let dir = env.get(&"RAVEN_TEST_DB").unwrap_or("");
   let mode = env.get(&"RAVEN_TEST_MODE").unwrap_or("");

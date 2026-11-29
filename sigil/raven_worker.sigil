@@ -21,6 +21,7 @@ use raven_records.SendRecordError;
 use raven_records.SendRecords;
 use raven_records.admit_job;
 use raven_records.finish;
+use raven_records.hash_recipients;
 use raven_records.mark_dead_lettered;
 use raven_records.record_rejected;
 use raven_records.schedule_retry;
@@ -31,6 +32,10 @@ use raven_smtp.SmtpError;
 use raven_smtp.SmtpProgress;
 use raven_smtp.connect_smtp_tcp;
 use raven_smtp.execute_smtp_tcp_attempt;
+use raven_telemetry.Event;
+use raven_telemetry.Telemetry;
+use raven_telemetry.note;
+use raven_telemetry.record_attempt;
 
 pub enum WorkerError {
   Queue(StoreError),
@@ -56,6 +61,7 @@ pub struct Relay {
   port: Int,
   secret: Option<SmtpSecret>,
   config: SmtpConfig,
+  telemetry: Option<Telemetry>,
 }
 
 impl Relay {
@@ -65,7 +71,7 @@ impl Relay {
     ensures none
     effects none
   {
-    return Relay { host: host, port: port, secret: secret, config: config };
+    return Relay { host: host, port: port, secret: secret, config: config, telemetry: None };
   }
 }
 
@@ -227,22 +233,29 @@ fn process_delivery(queue: &mut QueueStore, records: &mut SendRecords, job: &Del
   intent "ジョブを検証し、送信権の確定後に SMTP を一度試行する。"
   requires none
   ensures none
-  effects clock, fs, net.client, task.spawn, task.suspend
+  effects clock, fs, net.client, task
 {
-  return match parse_envelope(&job.payload) {
+  let processed = match parse_envelope(&job.payload) {
     Ok(envelope) => match decode_message(&envelope) {
       Ok(message) => deliver(&mut queue, &mut records, &job, &relay, &envelope, &message, now),
       Err(_) => reject(&mut queue, &mut records, &job, &envelope, now),
     },
     Err(_) => complete(&mut queue, &job, now, Work.Rejected),
   };
+  match &processed {
+    Ok(Work.Rejected) => {
+      let _ = note(&relay.telemetry, Event.PermanentlyFailed, Bytes.new());
+    }
+    _ => {}
+  }
+  return processed;
 }
 
 fn deliver(queue: &mut QueueStore, records: &mut SendRecords, job: &Delivery, relay: &Relay, envelope: &Envelope, message: &EmailMessage, now: Int) -> Result<Work, WorkerError>
   intent "永続送信記録で冪等性を確保してから SMTP 試行を実行する。"
   requires none
   ensures none
-  effects clock, fs, net.client, task.spawn, task.suspend
+  effects clock, fs, net.client, task
 {
   match admit_job(&mut records, &envelope.mail_id, &envelope.idempotency_key, &message, job.id, now) {
     Ok(true) => {}
@@ -258,11 +271,20 @@ fn deliver(queue: &mut QueueStore, records: &mut SendRecords, job: &Delivery, re
       };
     }
   }
+  let hashes = hash_recipients(&message);
+  let _ = note(&relay.telemetry, Event.RelayStarted, hashes.clone());
+  let started = clock.monotonic_nanos();
   let attempt = smtp_attempt(&relay, &message);
+  let _ = record_attempt(&relay.telemetry, started, job.attempt > 0);
   let finished = utc_seconds().map_err(|error| WorkerError.Records(error))?;
   match attempt {
     Attempt.Complete(outcome) => {
       let _ = finish(&mut records, &envelope.mail_id, &outcome, finished).map_err(|error| WorkerError.Records(error))?;
+      let event = match outcome {
+        SendOutcome.Delivered(_) => Event.Succeeded,
+        SendOutcome.Failed(_) => Event.PermanentlyFailed,
+      };
+      let _ = note(&relay.telemetry, event, hashes);
       return complete(&mut queue, &job, finished, Work.Completed);
     }
     Attempt.Retry(code) => {
@@ -272,11 +294,13 @@ fn deliver(queue: &mut QueueStore, records: &mut SendRecords, job: &Delivery, re
         Some(current) => {
           if is_dead_lettered(&current.state) {
             let _ = mark_dead_lettered(&mut records, job.id, finished).map_err(|error| WorkerError.Records(error))?;
+            let _ = note(&relay.telemetry, Event.RetryExhausted, hashes);
             return Ok(Work.DeadLettered);
           }
         }
         None => {}
       }
+      let _ = note(&relay.telemetry, Event.RetryScheduled, hashes);
       return Ok(Work.RetryScheduled);
     }
   }
@@ -286,10 +310,15 @@ pub fn work_one(queue: &mut QueueStore, records: &mut SendRecords, relay: &Relay
   intent "専用の raven.send から 1 件だけ取得し、Herald に ACK または遅延 NACK を返す。"
   requires none
   ensures none
-  effects clock, fs, net.client, task.spawn, task.suspend
+  effects clock, fs, net.client, task
 {
   let now = utc_seconds().map_err(|error| WorkerError.Records(error))?;
   let recovered = reconcile_dead_letters(&mut queue, &mut records, now)?;
+  let mut i = 0;
+  while i < recovered {
+    let _ = note(&relay.telemetry, Event.DeadLettered, Bytes.new());
+    i = i + 1;
+  }
   match dequeue_job(&mut queue, now, lease_seconds).map_err(|error| WorkerError.Queue(error))? {
     Some(job) => {
       return process_delivery(&mut queue, &mut records, &job, &relay, now);

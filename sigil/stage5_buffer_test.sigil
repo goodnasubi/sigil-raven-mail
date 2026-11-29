@@ -1,0 +1,57 @@
+module stage5_buffer_test
+  targets server
+  trust none
+
+use argus_observe.MetricState;
+use raven_telemetry.Event;
+use raven_telemetry.note;
+use raven_telemetry.telemetry;
+
+fn exercise() -> Option<Int>
+  intent "256 行の上限と、上限超過分の累積カウンタおよび有限な結果ラベルを検査する。"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let sink = Some(telemetry().ok()?);
+  let mut i = 0;
+  while i < 260 {
+    let _ = note(&sink, Event.Suppressed, Bytes.new())?;
+    i = i + 1;
+  }
+  let observer = match sink {
+    Some(value) => Some(value),
+    None => None,
+  }?;
+  let locked = observer.buffer.acquire().ok()?;
+  let buffer = locked.get();
+  let count = match buffer.entries {
+    Some(entries) => entries.len(),
+    None => -1,
+  };
+  if count != 256 {
+    return Some(1);
+  }
+  let dropped = match buffer.dropped.state {
+    Some(MetricState.Counter(value)) => value + 0.0,
+    _ => -1.0,
+  };
+  let suppressed = buffer.outcomes.get(3)?;
+  let outcomes = match suppressed.state {
+    Some(MetricState.Counter(value)) => value + 0.0,
+    _ => -1.0,
+  };
+  if dropped != 4.0 || outcomes != 260.0 {
+    return Some(2);
+  }
+  return Some(0);
+}
+
+pub fn main() -> Int
+  intent "観測バッファの境界を評価器とネイティブで確認する。"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  return exercise().unwrap_or(3);
+}

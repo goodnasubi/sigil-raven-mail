@@ -227,7 +227,7 @@ pub fn checkpoint_records(store: &mut SendRecords) -> Result<Bool, DbError>
   return checkpoint_database(&mut store.database);
 }
 
-fn hash_recipients(msg: &EmailMessage) -> Bytes
+pub fn hash_recipients(msg: &EmailMessage) -> Bytes
   intent "To、Cc、Bcc の順に固定長の SHA-256 値だけを連結する。"
   requires none
   ensures none

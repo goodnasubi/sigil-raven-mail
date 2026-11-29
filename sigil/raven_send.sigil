@@ -7,14 +7,20 @@ use raven_records.Acceptance;
 use raven_records.SendOutcome;
 use raven_records.SendRecordError;
 use raven_records.SendRecords;
+use raven_records.SendStatus;
 use raven_records.accept;
 use raven_records.claim;
 use raven_records.finish;
+use raven_records.hash_recipients;
 use raven_secret.SmtpSecret;
 use raven_smtp.SmtpConfig;
 use raven_smtp.SmtpError;
 use raven_smtp.connect_smtp_tcp;
 use raven_smtp.execute_smtp_tcp_dialog;
+use raven_telemetry.Event;
+use raven_telemetry.Telemetry;
+use raven_telemetry.note;
+use raven_telemetry.record_attempt;
 
 pub fn utc_seconds() -> Result<Int, SendRecordError>
   intent "記録用の UTC Unix 秒を取得する。"
@@ -90,4 +96,36 @@ pub fn send_recorded_attempt(store: &mut SendRecords, mail_id: &String, idempote
   let outcome = attempt();
   let record = finish(&mut store, &mail_id, &outcome, utc_seconds()?)?;
   return Ok(Acceptance.Accepted(record));
+}
+
+pub fn send_recorded_observed(store: &mut SendRecords, mail_id: &String, idempotency_key: &Option<String>, msg: &EmailMessage, attempt: fn() -> SendOutcome, telemetry: &Option<Telemetry>) -> Result<Acceptance, SendRecordError>
+  intent "同期送信の確定済み状態と実際の中継試行を観測する。"
+  requires none
+  ensures none
+  effects of(attempt), clock, fs, task.share, task.suspend
+{
+  let hashes = hash_recipients(&msg);
+  let recorded = send_recorded_attempt(&mut store, &mail_id, &idempotency_key, &msg, || {
+    let _ = note(&telemetry, Event.Accepted, hashes.clone());
+    let _ = note(&telemetry, Event.RelayStarted, hashes.clone());
+    let started = clock.monotonic_nanos();
+    let outcome = attempt();
+    let _ = record_attempt(&telemetry, started, false);
+    return outcome;
+  });
+  match &recorded {
+    Ok(Acceptance.Accepted(record)) => {
+      let code = record.reason_code.clone().unwrap_or(0);
+      let mut event = match record.status {
+        SendStatus.Delivered => Event.Succeeded,
+        _ => Event.PermanentlyFailed,
+      };
+      if code >= 400 && code < 500 {
+        event = Event.TransientFailure;
+      }
+      let _ = note(&telemetry, event, hashes);
+    }
+    _ => {}
+  }
+  return recorded;
 }
