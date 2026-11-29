@@ -1,0 +1,294 @@
+module raven_http
+  targets server
+  trust none
+
+use herald_persistence.QueueStore;
+use herald_persistence.enqueue_job;
+use raven_envelope.EnvelopeError;
+use raven_envelope.decode_envelope;
+use raven_envelope.decode_message;
+use raven_limits.max_envelope_bytes;
+use raven_message.EmailMessage;
+use raven_message.validate_email_message;
+use raven_records.Acceptance;
+use raven_records.SendOutcome;
+use raven_records.SendRecord;
+use raven_records.SendRecords;
+use raven_records.SendStatus;
+use raven_send.send_recorded_attempt;
+use raven_send.smtp_outcome;
+use raven_worker.Relay;
+
+pub struct MailStores {
+  queue: QueueStore,
+  records: SendRecords,
+}
+
+impl MailStores {
+  pub fn new(queue: QueueStore, records: SendRecords) -> MailStores
+    intent "HTTP 入口とワーカーで共有する永続ストアをまとめる。"
+    requires none
+    ensures none
+    effects none
+  {
+    return MailStores { queue: queue, records: records };
+  }
+}
+
+fn response(status: Int, body: &String) -> HttpResponse
+  intent "応答を固定の JSON 形式で返す。"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body.as_bytes()).with_header(&"content-type", &"application/json".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+}
+
+fn unauthorized() -> HttpResponse
+  intent "ADR 0037 の一様な認証失敗応答を返す。"
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(401, "unauthorized".as_bytes()).with_header(&"content-type", &"text/plain; charset=utf-8".as_bytes()).with_header(&"www-authenticate", &"Bearer".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes());
+}
+
+fn bad_request() -> HttpResponse
+  intent "要求の値を反映せずに 400 を返す。"
+  requires none
+  ensures none
+  effects none
+{
+  return response(400, &"{\"error\":\"bad_request\"}");
+}
+
+fn too_large() -> HttpResponse
+  intent "上限超過を 413 で拒否する。"
+  requires none
+  ensures none
+  effects none
+{
+  return response(413, &"{\"error\":\"payload_too_large\"}");
+}
+
+fn unavailable() -> HttpResponse
+  intent "内部エラーの内容を破棄して 503 を返す。"
+  requires none
+  ensures none
+  effects none
+{
+  return response(503, &"{\"error\":\"service_unavailable\"}");
+}
+
+fn bearer(req: &HttpRequest) -> Option<Bytes>
+  intent "重複しない Authorization の Bearer トークンを取得する。"
+  requires none
+  ensures none
+  effects none
+{
+  let headers = req.headers();
+  let mut count = 0;
+  let mut i = 0;
+  while i < headers.len() {
+    match headers.get(i) {
+      Some(header) => {
+        if header.name() == "authorization" {
+          count = count + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if count != 1 {
+    return None;
+  }
+  let header_value = req.header(&"authorization")?;
+  if header_value.byte_len() < 8 || header_value.byte_len() > 1031 {
+    return None;
+  }
+  let scheme = "bearer ".as_bytes();
+  let mut pos = 0;
+  while pos < 7 {
+    let mut byte = header_value.get(pos).unwrap_or(-1);
+    if byte >= 65 && byte <= 90 {
+      byte = byte + 32;
+    }
+    if byte != scheme.get(pos).unwrap_or(-2) {
+      return None;
+    }
+    pos = pos + 1;
+  }
+  return header_value.slice(7, header_value.byte_len()).ok();
+}
+
+fn authorized(subjects: &List<String>, subject: &String) -> Bool
+  intent "認証済みの主体に送信権限があるかを検査する。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < subjects.len() {
+    if subjects.get(i).map(|item| item.clone()).unwrap_or("") == subject {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn mail_id() -> Option<String>
+  intent "OS 乱数 128 ビットから送信 ID を採番する。"
+  requires none
+  ensures none
+  effects random
+{
+  let data = random.bytes(16)?;
+  let alphabet = "0123456789abcdef".as_bytes();
+  let mut hex = Bytes.new();
+  let mut i = 0;
+  while i < 16 {
+    let byte = data.get(i).unwrap_or(0);
+    hex.push(alphabet.get(byte / 16).unwrap_or(0));
+    hex.push(alphabet.get(byte % 16).unwrap_or(0));
+    i = i + 1;
+  }
+  return hex.to_string_utf8().ok();
+}
+
+fn queue_envelope(document: &JsonValue, id: &String) -> Option<Bytes>
+  intent "HTTP 封筒を既存の Herald ワーカーが読める JSON にする。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut nodes = document.nodes();
+  let mut fields = match nodes.get(document.root())? {
+    JsonNode.Object(items) => Some(items.clone()),
+    _ => None,
+  }?;
+  let id_index = nodes.len();
+  nodes.push(JsonNode.Str(id.clone()));
+  fields.push(JsonField.new("mail_id", id_index));
+  let root = nodes.len();
+  nodes.push(JsonNode.Object(fields));
+  return json.stringify(&JsonValue.new(nodes, root)).ok();
+}
+
+fn send_sync(records: &mut SendRecords, msg: &EmailMessage, id: &String, key: &Option<String>, relay: &Relay) -> HttpResponse
+  intent "送信権を確定した依頼を 15 秒以内で試行し、確定済みの状態を応答にする。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  let mut timed_out = false;
+  let outcome = send_recorded_attempt(&mut records, &id, &key, &msg, || {
+    let attempted = task.timeout(15000, || smtp_outcome(&relay.host, relay.port, &msg, &relay.secret, &relay.config)).unwrap_or(None);
+    match attempted {
+      Some(outcome) => {
+        return outcome;
+      }
+      None => {
+        timed_out = true;
+        return SendOutcome.Failed(0);
+      }
+    }
+  });
+  if timed_out {
+    return response(504, &"{\"error\":\"gateway_timeout\"}");
+  }
+  return match outcome {
+    Ok(Acceptance.Accepted(record)) => send_status(&record),
+    Ok(Acceptance.Duplicate(record)) => send_status(&record),
+    Err(_) => unavailable(),
+  };
+}
+
+fn send_status(record: &SendRecord) -> HttpResponse
+  intent "配信状態を HTTP 応答に変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  return match record.status {
+    SendStatus.Delivered => accepted(200, &record.mail_id),
+    SendStatus.Queued => accepted(202, &record.mail_id),
+    SendStatus.Sending => accepted(202, &record.mail_id),
+    SendStatus.RetryPending => accepted(202, &record.mail_id),
+    _ => response(502, &"{\"error\":\"bad_gateway\"}"),
+  };
+}
+
+fn accepted(status: Int, id: &String) -> HttpResponse
+  intent "採番済みの JSON に安全な送信 ID を返す。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut body = "{\"mail_id\":\"".as_bytes();
+  body.extend(&id.as_bytes());
+  body.extend(&"\"}".as_bytes());
+  return response(status, &body.to_string_utf8().unwrap_or("{}"));
+}
+
+pub fn handle_mail(req: &HttpRequest, key: &Secret, subjects: &List<String>, stores: &Lock<MailStores>, relay: &Relay) -> HttpResponse
+  intent "POST /mail/send を認証・認可して、検証済みの封筒を受け付ける。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  if req.path() != "/mail/send".as_bytes() {
+    return response(404, &"{\"error\":\"not_found\"}");
+  }
+  if req.method() != "POST" {
+    return response(405, &"{\"error\":\"method_not_allowed\"}").with_header(&"allow", &"POST".as_bytes());
+  }
+  return match handle_send(&req, &key, &subjects, &stores, &relay) {
+    Ok(reply) => reply,
+    Err(reply) => reply,
+  };
+}
+
+fn handle_send(req: &HttpRequest, key: &Secret, subjects: &List<String>, stores: &Lock<MailStores>, relay: &Relay) -> Result<HttpResponse, HttpResponse>
+  intent "認証と入力の検証が済んでから副作用を実行する。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, random, task
+{
+  let token = bearer(&req).ok_or(unauthorized())?;
+  let now = clock.unix_seconds().ok_or(unauthorized())?;
+  let identity = web.verify_bearer(&key, &"raven-mail", &token, now).map_err(|error| unauthorized())?;
+  if !authorized(&subjects, &identity.subject()) {
+    return Err(response(403, &"{\"error\":\"forbidden\"}"));
+  }
+
+  let payload = req.body();
+  if payload.byte_len() > max_envelope_bytes() {
+    return Err(too_large());
+  }
+  let document = json.parse(&payload).map_err(|error| bad_request())?;
+  let id = mail_id().ok_or(unavailable())?;
+  let envelope = decode_envelope(&document, Some(id.clone())).map_err(|error| bad_request())?;
+  let msg = decode_message(&envelope).map_err(|error| match error {
+    EnvelopeError.TooManyRecipients => too_large(),
+    EnvelopeError.Invalid => bad_request(),
+  })?;
+  let _ = validate_email_message(&msg).map_err(|error| bad_request())?;
+  let query = req.query();
+  if query != "sync=true".as_bytes() && query.byte_len() != 0 {
+    return Err(bad_request());
+  }
+  let queued = queue_envelope(&document, &id).ok_or(bad_request())?;
+  if queued.byte_len() > max_envelope_bytes() {
+    return Err(too_large());
+  }
+
+  let mut locked = stores.acquire().map_err(|error| unavailable())?;
+  let available = locked.get_mut();
+  if query.byte_len() != 0 {
+    return Ok(send_sync(&mut available.records, &msg, &id, &envelope.idempotency_key, &relay));
+  }
+  let _ = enqueue_job(&mut available.queue, now, queued, 0, None).map_err(|error| unavailable())?;
+  return Ok(accepted(202, &id));
+}

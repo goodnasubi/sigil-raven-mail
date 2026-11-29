@@ -1,0 +1,40 @@
+module stage4_token_fixture
+  targets server
+  trust none
+
+use rune_auth.issue_access_token;
+
+fn issue(args: &List<String>) -> Option<Bool>
+  intent "Rune のトークンをテスト専用の 0600 ファイルへ書き、標準出力には出さない。"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let secret_path = args.get(0)?.clone();
+  let user_path = args.get(1)?.clone();
+  let token_path = args.get(2)?.clone();
+  let audience = args.get(3)?.clone();
+  let mode = args.get(4)?.clone();
+  let key = fs.read_bytes(&Path.new(&secret_path), 32).ok()?;
+  let user = fs.read_bytes(&Path.new(&user_path), 16).ok()?;
+  let mut now = clock.unix_seconds()?;
+  if mode == "expired" {
+    now = now - 600;
+  }
+  let token = issue_access_token(&Secret.from_bytes(key), &audience, &user, now, 300)?;
+  let mut file = fs.open_options().write(true).open(&Path.new(&token_path)).ok()?;
+  let _ = file.write_all(&token).ok()?;
+  return Some(true);
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "テスト用トークンを発行し、固定の結果コードを返す。"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  if issue(&args).is_some() {
+    return 0;
+  }
+  return 1;
+}
