@@ -1,0 +1,416 @@
+module raven_telemetry
+  targets server
+  trust none
+
+use argus_observe.Level;
+use argus_observe.Line;
+use argus_observe.Metric;
+use argus_observe.MetricKind;
+use argus_observe.ObserveError;
+use argus_observe.label;
+use argus_observe.log_context;
+use argus_observe.log_line;
+use argus_observe.metric;
+
+pub enum Event {
+  Accepted,
+  RelayStarted,
+  Succeeded,
+  RetryScheduled,
+  TransientFailure,
+  PermanentlyFailed,
+  Suppressed,
+  DeadLettered,
+  RetryExhausted,
+}
+
+pub struct Entry {
+  event: Event,
+  hashes: Bytes,
+  seconds: Option<Int>,
+}
+
+pub struct Buffer {
+  entries: Option<List<Entry>>,
+  outcomes: List<Metric>,
+  duration: Metric,
+  retries: Metric,
+  workers: Metric,
+  dropped: Metric,
+}
+
+pub struct Telemetry {
+  buffer: Lock<Buffer>,
+}
+
+fn counter(name: &String) -> Result<Metric, ObserveError>
+  intent "Raven のラベルなしカウンタを作る。"
+  requires none
+  ensures none
+  effects none
+{
+  return metric(&"sigil-raven-mail", &name, MetricKind.Counter, &List.new());
+}
+
+pub fn telemetry() -> Result<Telemetry, ObserveError>
+  intent "プロセス内の上限付き観測バッファと固定の系列を作る。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut outcomes = List.new();
+  let mut states = List.new();
+  states.push("success");
+  states.push("transient_failure");
+  states.push("permanent_failure");
+  states.push("suppressed");
+  let mut i = 0;
+  while i < states.len() {
+    let outcome_name = states.get(i).map(|value| value.clone()).unwrap_or("");
+    let mut labels = List.new();
+    labels.push(label("state", outcome_name));
+    outcomes.push(metric(&"sigil-raven-mail", &"raven_send_total", MetricKind.Counter, &labels)?);
+    i = i + 1;
+  }
+  let mut bounds = List.new();
+  bounds.push(0.1);
+  bounds.push(0.5);
+  bounds.push(1.0);
+  bounds.push(5.0);
+  bounds.push(15.0);
+  bounds.push(30.0);
+  let duration = metric(&"sigil-raven-mail", &"raven_send_duration_seconds", MetricKind.Histogram(bounds), &List.new())?;
+  let workers = metric(&"sigil-raven-mail", &"raven_active_workers", MetricKind.Gauge, &List.new())?;
+  return Ok(Telemetry { buffer: Lock.new(Buffer { entries: Some(List.new()), outcomes: outcomes, duration: duration, retries: counter(&"raven_retry_total")?, workers: workers, dropped: counter(&"raven_telemetry_dropped_total")? }) });
+}
+
+pub fn note(telemetry: &Option<Telemetry>, event: Event, hashes: Bytes) -> Option<Bool>
+  intent "固定イベントと宛先ハッシュだけをバッファに積み、満杯なら欠落を加算する。"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let seconds = clock.unix_seconds();
+  let sink = match telemetry {
+    Some(sink) => Some(sink.buffer.clone()),
+    None => None,
+  }?;
+  let mut guard = sink.acquire().ok()?;
+  let buffer = guard.get_mut();
+  let status = match event {
+    Event.Succeeded => 0,
+    Event.RetryScheduled => 1,
+    Event.TransientFailure => 1,
+    Event.RetryExhausted => 1,
+    Event.PermanentlyFailed => 2,
+    Event.Suppressed => 3,
+    _ => -1,
+  };
+  if status >= 0 {
+    match buffer.outcomes.get_mut(status) {
+      Some(series) => {
+        let _ = series.record(1.0);
+      }
+      None => {}
+    }
+  }
+  let mut entries = buffer.entries.take().unwrap_or(List.new());
+  if entries.len() < 256 {
+    entries.push(Entry { event: event, hashes: hashes, seconds: seconds });
+  } else {
+    let _ = buffer.dropped.record(1.0);
+  }
+  buffer.entries = Some(entries);
+  return Some(true);
+}
+
+pub fn record_attempt(telemetry: &Option<Telemetry>, start: Option<Int>, retry: Bool) -> Option<Bool>
+  intent "中継所要時間と実際に開始した再試行を記録する。"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let end = clock.monotonic_nanos();
+  let sink = match telemetry {
+    Some(sink) => Some(sink.buffer.clone()),
+    None => None,
+  }?;
+  let mut guard = sink.acquire().ok()?;
+  let buffer = guard.get_mut();
+  if retry {
+    let _ = buffer.retries.record(1.0);
+  }
+  match start {
+    Some(begin) => {
+      match end {
+        Some(finish) => {
+          if finish >= begin {
+            let _ = buffer.duration.record(to_float(finish - begin) / 1000000000.0);
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  return Some(true);
+}
+
+pub fn worker_started(telemetry: &Option<Telemetry>) -> Option<Bool>
+  intent "サーバの稼働ワーカー数を記録する。"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let sink = match telemetry {
+    Some(sink) => Some(sink.buffer.clone()),
+    None => None,
+  }?;
+  let mut guard = sink.acquire().ok()?;
+  let buffer = guard.get_mut();
+  let _ = buffer.workers.record(1.0);
+  return Some(true);
+}
+
+fn digits(out: &mut Bytes, value: Int, divisor: Int)
+  intent "固定桁数の十進数を追記する。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut place = divisor;
+  while place > 0 {
+    out.push(48 + value / place % 10);
+    place = place / 10;
+  }
+}
+
+fn timestamp(seconds: Int) -> String
+  intent "Unix 秒をグレゴリオ暦の RFC 3339 UTC 時刻に変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  // 3 月を年初とする 400 年周期で閏日を数える。
+  let shifted = seconds / 86400 + 719468;
+  let era = shifted / 146097;
+  let day_of_era = shifted % 146097;
+  let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+  let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+  let march_month = (5 * day_of_year + 2) / 153;
+  let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+  let mut month = march_month + 3;
+  let mut year = year_of_era + era * 400;
+  if month > 12 {
+    month = month - 12;
+    year = year + 1;
+  }
+  let mut out = Bytes.new();
+  digits(&mut out, year, 1000);
+  out.push(45);
+  digits(&mut out, month, 10);
+  out.push(45);
+  digits(&mut out, day, 10);
+  out.push(84);
+  digits(&mut out, seconds / 3600 % 24, 10);
+  out.push(58);
+  digits(&mut out, seconds / 60 % 60, 10);
+  out.push(58);
+  digits(&mut out, seconds % 60, 10);
+  out.extend(&".000Z".as_bytes());
+  return out.to_string_utf8().unwrap_or("");
+}
+
+fn log_entry(entry: &Entry, now: Int) -> Result<Line, ObserveError>
+  intent "イベント名と個別の SHA-256 だけを Argus ログに変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  let name = match entry.event {
+    Event.Accepted => "accepted",
+    Event.RelayStarted => "relay_started",
+    Event.Succeeded => "success",
+    Event.RetryScheduled => "retry_scheduled",
+    Event.TransientFailure => "transient_failure",
+    Event.PermanentlyFailed => "permanent_failure",
+    Event.Suppressed => "suppressed",
+    Event.DeadLettered => "dead_lettered",
+    Event.RetryExhausted => "dead_lettered",
+  };
+  let alphabet = "0123456789abcdef".as_bytes();
+  let mut nodes = List.new();
+  let mut indices = List.new();
+  let mut offset = 0;
+  while offset + 32 <= entry.hashes.byte_len() {
+    let mut hex = Bytes.new();
+    let mut i = 0;
+    while i < 32 {
+      let byte = entry.hashes.get(offset + i).unwrap_or(0);
+      hex.push(alphabet.get(byte / 16).unwrap_or(0));
+      hex.push(alphabet.get(byte % 16).unwrap_or(0));
+      i = i + 1;
+    }
+    indices.push(nodes.len());
+    nodes.push(JsonNode.Str(hex.to_string_utf8().unwrap_or("")));
+    offset = offset + 32;
+  }
+  let array = nodes.len();
+  nodes.push(JsonNode.Array(indices));
+  let root = nodes.len();
+  let mut fields = List.new();
+  fields.push(JsonField.new("recipient_sha256", array));
+  nodes.push(JsonNode.Object(fields));
+  let context = log_context(None, None, None, None, Some(JsonValue.new(nodes, root)));
+  return log_line(&timestamp(entry.seconds.clone().unwrap_or(now)), &"sigil-raven-mail", Level.Info, &name, &context);
+}
+
+fn take(sink: &Telemetry, sample_metrics: Bool) -> Option<(List<Entry>, List<Metric>)>
+  intent "送信前にログを取り出し、累積メトリクスを複製する。"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut guard = sink.buffer.acquire().ok()?;
+  let buffer = guard.get_mut();
+  let entries = buffer.entries.take()?;
+  buffer.entries = Some(List.new());
+  if !sample_metrics {
+    return Some((entries, List.new()));
+  }
+  let mut series = buffer.outcomes.clone();
+  series.push(buffer.duration.clone());
+  series.push(buffer.retries.clone());
+  series.push(buffer.workers.clone());
+  series.push(buffer.dropped.clone());
+  return Some((entries, series));
+}
+
+fn send(lines: &List<Line>, port: Int, sent: &Atomic<Int>) -> Result<Bool, NetError>
+  intent "Argus の生 TCP 収集口に送り、行ごとの OK を確かめる。"
+  requires none
+  ensures none
+  effects net.client, task.share, task.suspend
+{
+  let mut client = net.connect(&"127.0.0.1", port)?;
+  let mut i = 0;
+  while i < lines.len() {
+    match lines.get(i) {
+      Some(line) => {
+        client.write_all(&line.ndjson())?;
+        let mut reply = Bytes.new();
+        while reply.byte_len() < 3 {
+          let chunk = client.read(3 - reply.byte_len())?;
+          if chunk.byte_len() == 0 {
+            return Ok(false);
+          }
+          reply.extend(&chunk);
+        }
+        if reply != "OK\n".as_bytes() {
+          return Ok(false);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+    sent.store(i);
+  }
+  return Ok(true);
+}
+
+pub fn flush_forever(sink: &Telemetry, port: Int)
+  intent "配送処理の外で収集口へ送信し、欠落を次回の累積カウンタに反映する。"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let mut last = -1;
+  let mut last_metrics = -10;
+  while true {
+    match clock.unix_seconds() {
+      Some(now) => {
+        if now > last {
+          last = now;
+          let sample_metrics = now - last_metrics >= 10;
+          if sample_metrics {
+            last_metrics = now;
+          }
+          let _ = flush(&sink, port, now, sample_metrics);
+        }
+      }
+      None => {}
+    }
+    task.sleep(100);
+  }
+}
+
+fn flush(sink: &Telemetry, port: Int, now: Int, sample_metrics: Bool) -> Option<Bool>
+  intent "送信中はバッファのロックを保持しない。"
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let (entries, series) = take(&sink, sample_metrics)?;
+  let mut lines = List.new();
+  let mut i = 0;
+  while i < entries.len() {
+    match entries.get(i) {
+      Some(entry) => {
+        match log_entry(&entry, now) {
+          Ok(line) => {
+            lines.push(line);
+          }
+          Err(_) => {}
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let logs_len = lines.len();
+  let ts = timestamp(now);
+  i = 0;
+  while i < series.len() {
+    match series.get(i) {
+      Some(item) => {
+        match item.snapshot(&ts) {
+          Ok(samples) => {
+            let mut j = 0;
+            while j < samples.len() {
+              match samples.get(j) {
+                Some(line) => {
+                  lines.push(line.clone());
+                }
+                None => {}
+              }
+              j = j + 1;
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if lines.is_empty() {
+    return Some(true);
+  }
+  let sent = Atomic.new(0);
+  let _ = task.timeout(10000, || send(&lines, port, &sent));
+  let mut logs_sent = sent.load();
+  if logs_sent > logs_len {
+    logs_sent = logs_len;
+  }
+  if logs_sent < entries.len() {
+    match sink.buffer.acquire() {
+      Ok(guard) => {
+        let mut locked = guard;
+        let buffer = locked.get_mut();
+        let _ = buffer.dropped.record(to_float(entries.len() - logs_sent));
+      }
+      Err(_) => {}
+    }
+  }
+  return Some(true);
+}

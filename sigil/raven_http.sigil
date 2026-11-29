@@ -15,8 +15,11 @@ use raven_records.SendOutcome;
 use raven_records.SendRecord;
 use raven_records.SendRecords;
 use raven_records.SendStatus;
-use raven_send.send_recorded_attempt;
+use raven_records.hash_recipients;
+use raven_send.send_recorded_observed;
 use raven_send.smtp_outcome;
+use raven_telemetry.Event;
+use raven_telemetry.note;
 use raven_worker.Relay;
 
 pub struct MailStores {
@@ -180,10 +183,10 @@ fn send_sync(records: &mut SendRecords, msg: &EmailMessage, id: &String, key: &O
   intent "送信権を確定した依頼を 15 秒以内で試行し、確定済みの状態を応答にする。"
   requires none
   ensures none
-  effects clock, fs, net.client, task.spawn, task.suspend
+  effects clock, fs, net.client, task
 {
   let mut timed_out = false;
-  let outcome = send_recorded_attempt(&mut records, &id, &key, &msg, || {
+  let outcome = send_recorded_observed(&mut records, &id, &key, &msg, || {
     let attempted = task.timeout(15000, || smtp_outcome(&relay.host, relay.port, &msg, &relay.secret, &relay.config)).unwrap_or(None);
     match attempted {
       Some(outcome) => {
@@ -194,7 +197,7 @@ fn send_sync(records: &mut SendRecords, msg: &EmailMessage, id: &String, key: &O
         return SendOutcome.Failed(0);
       }
     }
-  });
+  }, &relay.telemetry);
   if timed_out {
     return response(504, &"{\"error\":\"gateway_timeout\"}");
   }
@@ -279,6 +282,9 @@ fn handle_send(req: &HttpRequest, key: &Secret, subjects: &List<String>, stores:
   if query != "sync=true".as_bytes() && query.byte_len() != 0 {
     return Err(bad_request());
   }
+  if query.byte_len() != 0 && envelope.send_at.is_some() {
+    return Err(bad_request());
+  }
   let queued = queue_envelope(&document, &id).ok_or(bad_request())?;
   if queued.byte_len() > max_envelope_bytes() {
     return Err(too_large());
@@ -289,6 +295,16 @@ fn handle_send(req: &HttpRequest, key: &Secret, subjects: &List<String>, stores:
   if query.byte_len() != 0 {
     return Ok(send_sync(&mut available.records, &msg, &id, &envelope.idempotency_key, &relay));
   }
-  let _ = enqueue_job(&mut available.queue, now, queued, 0, None).map_err(|error| unavailable())?;
+  let enqueue_time = clock.unix_seconds().ok_or(unavailable())?;
+  let delay = envelope.send_at.unwrap_or(enqueue_time) - enqueue_time;
+  if delay > 86400 {
+    return Err(bad_request());
+  }
+  let mut delay_seconds = 0;
+  if delay > 0 {
+    delay_seconds = delay;
+  }
+  let _ = enqueue_job(&mut available.queue, enqueue_time, queued, delay_seconds, None).map_err(|error| unavailable())?;
+  let _ = note(&relay.telemetry, Event.Accepted, hash_recipients(&msg));
   return Ok(accepted(202, &id));
 }

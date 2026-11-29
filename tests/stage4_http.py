@@ -13,9 +13,6 @@ import tempfile
 import threading
 import time
 
-RAVEN, SIGIX, RUNE = sys.argv[1:]
-
-
 def args(*values):
     return "[" + ",".join(map(str, values)) + "]"
 
@@ -27,10 +24,10 @@ def private_file(directory, name, data=b""):
     return path
 
 
-def token(directory, key, user, name, audience="raven-mail", mode="current"):
+def token(rune, directory, key, user, name, audience="raven-mail", mode="current"):
     path = private_file(directory, name)
     completed = subprocess.run(
-        [RUNE, args(key, user, path, audience, mode)], capture_output=True, check=True, timeout=10
+        [rune, args(key, user, path, audience, mode)], capture_output=True, check=True, timeout=10
     )
     assert completed.stdout.strip() == b"0", "Rune fixture failed"
     value = path.read_bytes()
@@ -57,8 +54,10 @@ def wait_listening(process, port):
 
 
 @contextlib.contextmanager
-def process(argv):
-    with subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+def process(argv, **options):
+    options.setdefault("stdout", subprocess.DEVNULL)
+    options.setdefault("stderr", subprocess.DEVNULL)
+    with subprocess.Popen(argv, **options) as proc:
         try:
             yield proc
         finally:
@@ -104,8 +103,8 @@ class Relay(socketserver.StreamRequestHandler):
                 self.wfile.write(b"500 unknown command\r\n")
 
 
-def send(port, payload, expected, headers=(), path="/mail/send", method="POST"):
-    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=25)) as conn:
+def send(port, payload, expected, headers=(), path="/mail/send", method="POST", timeout=25):
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as conn:
         conn.putrequest(method, path)
         conn.putheader("Content-Type", "application/json")
         conn.putheader("Content-Length", str(len(payload)))
@@ -144,82 +143,87 @@ def wait_for_delivery(relay, count):
     assert len(relay.delivered) == count, "unexpected number of SMTP deliveries"
 
 
-with tempfile.TemporaryDirectory() as temporary, socketserver.ThreadingTCPServer(
-    ("127.0.0.1", 0), Relay
-) as relay:
-    relay.daemon_threads = True
-    relay.delivered = []
-    relay.release = threading.Event()
-    thread = threading.Thread(target=relay.serve_forever, daemon=True)
-    thread.start()
-    root = pathlib.Path(temporary)
-    key = private_file(root, "key", os.urandom(32))
-    sender = os.urandom(16)
-    user = private_file(root, "user", sender)
-    stranger = private_file(root, "stranger", os.urandom(16))
-    raven_port, proxy_port = free_port(), free_port()
-    while proxy_port == raven_port:
-        proxy_port = free_port()
-    config = root / "sigix.json"
-    config.write_text(json.dumps({
-        "listen": f"127.0.0.1:{proxy_port}",
-        "routes": [{"prefix": "/mail/", "type": "proxy", "backends": [f"127.0.0.1:{raven_port}"]}],
-    }))
-    raven_args = list(map(str, (RAVEN,
-        raven_port, root / "queue", root / "records", "127.0.0.1",
-        relay.server_address[1], "-", key, "u" + sender.hex(),
-    )))
-    key.chmod(0o644)
-    refused = subprocess.run(raven_args, capture_output=True, timeout=5)
-    assert refused.returncode == 2, "Raven accepted an insecure audience key file"
-    assert not refused.stdout and not refused.stderr, "Raven printed a startup error"
-    key.chmod(0o600)
-    try:
-        with process(raven_args) as raven, process([SIGIX, args(f"--config={config}")]) as sigix:
-            wait_listening(raven, raven_port)
-            wait_listening(sigix, proxy_port)
-            good = token(root, key, user, "good")
-            denied = token(root, key, stranger, "denied")
-            wrong_aud = token(root, key, user, "wrong-aud", "another-service")
-            expired = token(root, key, user, "expired", mode="expired")
-            tag_start = good.rindex(b".") + 1
-            replacement = b"A" if good[tag_start:tag_start + 1] != b"A" else b"B"
-            forged = good[:tag_start] + replacement + good[tag_start + 1:]
-            valid = (good,)
+def main(raven_bin, sigix_bin, rune_bin):
+    with tempfile.TemporaryDirectory() as temporary, socketserver.ThreadingTCPServer(
+        ("127.0.0.1", 0), Relay
+    ) as relay:
+        relay.daemon_threads = True
+        relay.delivered = []
+        relay.release = threading.Event()
+        thread = threading.Thread(target=relay.serve_forever, daemon=True)
+        thread.start()
+        root = pathlib.Path(temporary)
+        key = private_file(root, "key", os.urandom(32))
+        sender = os.urandom(16)
+        user = private_file(root, "user", sender)
+        stranger = private_file(root, "stranger", os.urandom(16))
+        raven_port, proxy_port = free_port(), free_port()
+        while proxy_port == raven_port:
+            proxy_port = free_port()
+        config = root / "sigix.json"
+        config.write_text(json.dumps({
+            "listen": f"127.0.0.1:{proxy_port}",
+            "routes": [{"prefix": "/mail/", "type": "proxy", "backends": [f"127.0.0.1:{raven_port}"]}],
+        }))
+        raven_args = list(map(str, (raven_bin,
+            raven_port, root / "queue", root / "records", "127.0.0.1",
+            relay.server_address[1], "-", key, "u" + sender.hex(),
+        )))
+        key.chmod(0o644)
+        refused = subprocess.run(raven_args, capture_output=True, timeout=5)
+        assert refused.returncode == 2, "Raven accepted an insecure audience key file"
+        assert not refused.stdout and not refused.stderr, "Raven printed a startup error"
+        key.chmod(0o600)
+        try:
+            with process(raven_args) as raven, process([sigix_bin, args(f"--config={config}")]) as sigix:
+                wait_listening(raven, raven_port)
+                wait_listening(sigix, proxy_port)
+                good = token(rune_bin, root, key, user, "good")
+                denied = token(rune_bin, root, key, stranger, "denied")
+                wrong_aud = token(rune_bin, root, key, user, "wrong-aud", "another-service")
+                expired = token(rune_bin, root, key, user, "expired", mode="expired")
+                tag_start = good.rindex(b".") + 1
+                replacement = b"A" if good[tag_start:tag_start + 1] != b"A" else b"B"
+                forged = good[:tag_start] + replacement + good[tag_start + 1:]
+                valid = (good,)
 
-            send(proxy_port, mail(), 404, valid, path="/mail/unknown")
-            send(proxy_port, b"", 405, valid, method="GET")
-            for auth in ((), (b"Basic synthetic",), (forged,), (expired,), (wrong_aud,), (good, good)):
-                send(proxy_port, mail(), 401, auth)
-            send(proxy_port, mail(), 403, (denied,))
-            send(proxy_port, b"x" * (768 * 1024 + 1), 413, valid)
-            send(proxy_port, mail(to=["to@example.test"] * 49,
-                                  cc=["cc@example.test"], bcc=["bcc@example.test"]), 413, valid)
-            send(proxy_port, mail(subject="invalid\r\nheader"), 400, valid)
-            send(proxy_port, mail(text_body="x" * (256 * 1024), html_body="x"), 400, valid)
-            send(proxy_port, mail(mail_id="client-id"), 400, valid)
-            send(proxy_port, b"{", 400, valid)
-            assert not relay.delivered
+                send(proxy_port, mail(), 404, valid, path="/mail/unknown")
+                send(proxy_port, b"", 405, valid, method="GET")
+                for auth in ((), (b"Basic synthetic",), (forged,), (expired,), (wrong_aud,), (good, good)):
+                    send(proxy_port, mail(), 401, auth)
+                send(proxy_port, mail(), 403, (denied,))
+                send(proxy_port, b"x" * (768 * 1024 + 1), 413, valid)
+                send(proxy_port, mail(to=["to@example.test"] * 49,
+                                      cc=["cc@example.test"], bcc=["bcc@example.test"]), 413, valid)
+                send(proxy_port, mail(subject="invalid\r\nheader"), 400, valid)
+                send(proxy_port, mail(text_body="x" * (256 * 1024), html_body="x"), 400, valid)
+                send(proxy_port, mail(mail_id="client-id"), 400, valid)
+                send(proxy_port, b"{", 400, valid)
+                assert not relay.delivered
 
-            payload = mail(to=["to@example.test"] * 50)
-            payload += b" " * (768 * 1024 - len(payload))
-            async_id = send(proxy_port, payload, 202, valid)
-            wait_for_delivery(relay, 1)
+                payload = mail(to=["to@example.test"] * 50)
+                payload += b" " * (768 * 1024 - len(payload))
+                async_id = send(proxy_port, payload, 202, valid)
+                wait_for_delivery(relay, 1)
 
-            sync_path = "/mail/send?sync=true"
-            sync_body = mail(idempotency_key="synchronous-replay")
-            sync_id = send(proxy_port, sync_body, 200, valid, sync_path)
-            assert async_id != sync_id
-            assert send(proxy_port, sync_body, 200, valid, sync_path) == sync_id
-            wait_for_delivery(relay, 2)
-            send(proxy_port, mail(to=["reject@example.test"]), 502, valid, sync_path)
-            before = time.monotonic()
-            send(proxy_port, mail(to=["stall@example.test"]), 504, valid, sync_path)
-            assert time.monotonic() - before < 18, "SMTP timeout exceeded 15 seconds plus HTTP overhead"
-            assert len(relay.delivered) == 2
-    finally:
-        relay.release.set()
-        relay.shutdown()
-        thread.join(timeout=5)
+                sync_path = "/mail/send?sync=true"
+                sync_body = mail(idempotency_key="synchronous-replay")
+                sync_id = send(proxy_port, sync_body, 200, valid, sync_path)
+                assert async_id != sync_id
+                assert send(proxy_port, sync_body, 200, valid, sync_path) == sync_id
+                wait_for_delivery(relay, 2)
+                send(proxy_port, mail(to=["reject@example.test"]), 502, valid, sync_path)
+                before = time.monotonic()
+                send(proxy_port, mail(to=["stall@example.test"]), 504, valid, sync_path)
+                assert time.monotonic() - before < 18, "SMTP timeout exceeded 15 seconds plus HTTP overhead"
+                assert len(relay.delivered) == 2
+        finally:
+            relay.release.set()
+            relay.shutdown()
+            thread.join(timeout=5)
 
-print("Stage 4 sigix, Rune auth, envelope limits and SMTP integration tests passed.")
+    print("Stage 4 sigix, Rune auth, envelope limits and SMTP integration tests passed.")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

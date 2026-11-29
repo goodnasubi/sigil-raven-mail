@@ -6,6 +6,7 @@ sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
 rune_auth_sha=1aa36a7b571dd6ef1c211edb9514d6398c7d593d
 sigix_sha=430b484b4f8d35f313a857974f7d1d63ad06cad3
+argus_sha=113aeed4932d841d752d752e77dc767ed6b4c886
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
@@ -63,6 +64,8 @@ cp "$repo_root"/sigil/*.sigil "$root/"
 cp "$repo_root/Sigil.toml" "$root/"
 cp -r "$db_root/db" "$root/"
 cp "$herald_root"/herald_{queue,persistence}.sigil "$root/"
+fetch_pinned https://github.com/goodnasubi/sigil-argus-observe.git "$argus_sha" "$scratch/argus"
+cp "$scratch"/argus/argus_{observe,collect,health,query,receive}.sigil "$root/"
 
 "$sigil" fmt --check "$repo_root"/sigil/*.sigil
 
@@ -140,3 +143,8 @@ cp "$rune_root/sigil/rune_auth.sigil" "$root/"
 "$sigil" build --root "$root" "$root/stage4_token_fixture.sigil" main -o "$scratch/rune-token"
 "$sigil" build --root "$sigix_root" "$sigix_root/main.sigil" main -o "$scratch/sigix-server"
 python3 "$repo_root/tests/stage4_http.py" "$scratch/raven-http" "$scratch/sigix-server" "$scratch/rune-token"
+
+run_entry stage5_buffer_test "Stage 5 telemetry buffer limits"
+"$sigil" check --root "$root" "$root/stage5_argus_fixture.sigil"
+"$sigil" build --raw-argv --root "$root" "$root/stage5_argus_fixture.sigil" main -o "$scratch/argus-receiver"
+python3 -B "$repo_root/tests/stage5_observability.py" "$scratch/raven-http" "$scratch/rune-token" "$scratch/argus-receiver"

@@ -17,6 +17,7 @@ pub struct Envelope {
   fields: List<JsonField>,
   mail_id: String,
   idempotency_key: Option<String>,
+  send_at: Option<Int>,
 }
 
 fn field(nodes: &List<JsonNode>, fields: &List<JsonField>, name: &String) -> Option<JsonNode>
@@ -111,12 +112,26 @@ pub fn decode_envelope(document: &JsonValue, assigned_id: Option<String>) -> Res
           if assigned_id.is_some() && supplied_id.is_some() {
             return Err(EnvelopeError.Invalid);
           }
+          let http_ingress = assigned_id.is_some();
           let mail_id = match assigned_id {
             Some(id) => id,
             None => required_string(supplied_id)?,
           };
           let key = optional_string(field(&nodes, &fields, &"idempotency_key"))?;
-          return Ok(Envelope { fields: fields.clone(), nodes: nodes, mail_id: mail_id, idempotency_key: key });
+          let mut send_at = None;
+          if http_ingress {
+            send_at = match field(&nodes, &fields, &"send_at") {
+              None => None,
+              Some(JsonNode.Null) => None,
+              Some(JsonNode.Int(seconds)) => Some(seconds),
+              _ => Some(-1),
+            };
+            let scheduled = send_at.clone().unwrap_or(0);
+            if scheduled < 0 || scheduled > 253402300799 {
+              return Err(EnvelopeError.Invalid);
+            }
+          }
+          return Ok(Envelope { fields: fields.clone(), nodes: nodes, mail_id: mail_id, idempotency_key: key, send_at: send_at });
         }
         _ => {}
       }
