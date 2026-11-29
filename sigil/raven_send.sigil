@@ -1,0 +1,83 @@
+module raven_send
+  targets server
+  trust none
+
+use raven_message.EmailMessage;
+use raven_records.Acceptance;
+use raven_records.SendOutcome;
+use raven_records.SendRecordError;
+use raven_records.SendRecords;
+use raven_records.accept;
+use raven_records.claim;
+use raven_records.finish;
+use raven_secret.SmtpSecret;
+use raven_smtp.SmtpConfig;
+use raven_smtp.SmtpError;
+use raven_smtp.connect_smtp_tcp;
+use raven_smtp.execute_smtp_tcp_dialog;
+
+fn utc_seconds() -> Result<Int, SendRecordError>
+  intent "記録用の UTC Unix 秒を取得する。"
+  requires none
+  ensures none
+  effects clock
+{
+  return match clock.unix_seconds() {
+    Some(now) => Ok(now),
+    None => Err(SendRecordError.InvalidTime),
+  };
+}
+
+fn smtp_failure(code: Int) -> SendOutcome
+  intent "4xx・5xx の SMTP 応答コードを保存し、それ以外の失敗は 0 で表す。"
+  requires none
+  ensures none
+  effects none
+{
+  if code >= 400 && code < 600 {
+    return SendOutcome.Failed(code);
+  }
+  return SendOutcome.Failed(0);
+}
+
+fn smtp_outcome(host: &String, port: Int, msg: &EmailMessage, secret: &Option<SmtpSecret>, config: &SmtpConfig) -> SendOutcome
+  intent "SMTP へ一度だけ接続し、応答本文を保持せず終了コードに変換する。"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match connect_smtp_tcp(&host, port) {
+    Ok(client) => {
+      let mut connected = client;
+      return match execute_smtp_tcp_dialog(&mut connected, &msg, &secret, &config) {
+        Ok(reply) => SendOutcome.Delivered(reply.status_code),
+        Err(error) => match error {
+          SmtpError.Transient(code, _) => smtp_failure(code),
+          SmtpError.Permanent(code, _) => smtp_failure(code),
+          _ => SendOutcome.Failed(0),
+        },
+      };
+    }
+    Err(_) => {
+      return SendOutcome.Failed(0);
+    }
+  }
+}
+
+pub fn send_recorded_tcp(store: &mut SendRecords, mail_id: &String, idempotency_key: &Option<String>, msg: &EmailMessage, host: &String, port: Int, secret: &Option<SmtpSecret>, config: &SmtpConfig) -> Result<Acceptance, SendRecordError>
+  intent "送信権を確定した新規依頼だけを SMTP に渡し、既存依頼には保存済み状態を返す。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  match accept(&mut store, &mail_id, &idempotency_key, &msg, utc_seconds()?)? {
+    Acceptance.Duplicate(record) => {
+      return Ok(Acceptance.Duplicate(record));
+    }
+    Acceptance.Accepted(_) => {}
+  }
+  let _ = claim(&mut store, &mail_id, utc_seconds()?)?;
+  let outcome = smtp_outcome(&host, port, &msg, &secret, &config);
+  let record = finish(&mut store, &mail_id, &outcome, utc_seconds()?)?;
+  return Ok(Acceptance.Accepted(record));
+}

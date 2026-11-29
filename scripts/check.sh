@@ -2,6 +2,7 @@
 set -euo pipefail
 
 sigil_sha=7b34fae86e95624e26fb86a4d3c77a0af54a9de6
+sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
@@ -27,6 +28,14 @@ if [[ -z "$sigil_root" ]]; then
 fi
 
 test "$(git -C "$sigil_root" rev-parse HEAD)" = "$sigil_sha"
+test -z "$(git -C "$sigil_root" status --porcelain --untracked-files=all)"
+
+db_root=${SIGIL_DB_SOURCE:-"$scratch/sigil-db"}
+if [[ -z ${SIGIL_DB_SOURCE:-} ]]; then
+  fetch_pinned https://github.com/goodnasubi/sigil-db.git "$sigil_db_sha" "$db_root"
+fi
+test "$(git -C "$db_root" rev-parse HEAD)" = "$sigil_db_sha"
+test -z "$(git -C "$db_root" status --porcelain --untracked-files=all)"
 
 cargo_target=${CARGO_TARGET_DIR:-target}
 if [[ ! -x "$sigil_root/$cargo_target/release/sigil" ]]; then
@@ -42,19 +51,20 @@ root="$scratch/root"
 mkdir -p "$root"
 cp "$repo_root"/sigil/*.sigil "$root/"
 cp "$repo_root/Sigil.toml" "$root/"
+cp -r "$db_root/db" "$root/"
 
 "$sigil" fmt --check "$repo_root"/sigil/*.sigil
 
 run_entry() {
-  local entry=$1 label=$2 evaluator native
+  local entry=$1 label=$2 db_base=${3:-} evaluator native
   "$sigil" check --root "$root" "$root/$entry.sigil"
-  evaluator=$("$sigil" run --root "$root" "$root/$entry.sigil" main | tail -n 1)
+  evaluator=$(RAVEN_TEST_DB="${db_base:+${db_base}-evaluator}" "$sigil" run --root "$root" "$root/$entry.sigil" main | tail -n 1)
   if [[ "$evaluator" != 0 ]]; then
     printf '%s: evaluator test failed (%s)\n' "$label" "$evaluator" >&2
     exit 1
   fi
   "$sigil" build --root "$root" "$root/$entry.sigil" main -o "$scratch/$entry"
-  native=$("$scratch/$entry" | tail -n 1)
+  native=$(RAVEN_TEST_DB="${db_base:+${db_base}-native}" "$scratch/$entry" | tail -n 1)
   if [[ "$native" != 0 ]]; then
     printf '%s: native test failed (%s)\n' "$label" "$native" >&2
     exit 1
@@ -63,6 +73,9 @@ run_entry() {
 }
 
 run_entry stage1_core_test "Stage 1 email types and SMTP client core"
+
+run_entry stage2_records_test "Stage 2 send records" "$scratch/records"
+python3 "$repo_root/tests/stage2_concurrency.py" "$scratch/stage2_records_test" "$scratch"
 
 # 実 TCP ソケット統合テスト（ループバックモックサーバー）
 port_file="$scratch/mock_port.txt"
@@ -85,3 +98,20 @@ if [[ "$tcp_res" != 0 ]]; then
   exit 1
 fi
 printf 'Stage 1 TCP live test passed.\n'
+
+# 同一キーの実 SMTP 送信は最初の 1 件だけ接続する。
+rm -f "$port_file"
+python3 "$repo_root/tests/mock_smtp_server.py" "$port_file" &
+server_pid=$!
+while [[ ! -s "$port_file" ]]; do
+  if ! kill -0 "$server_pid" 2>/dev/null; then
+    wait "$server_pid"
+    exit 1
+  fi
+  sleep 0.05
+done
+
+result=$(RAVEN_TEST_DB="$scratch/records-smtp" RAVEN_TEST_SMTP_PORT="$(cat "$port_file")" "$scratch/stage2_records_test" | tail -n 1)
+wait "$server_pid"
+test "$result" = 0
+printf 'Stage 2 recorded TCP send test passed.\n'
