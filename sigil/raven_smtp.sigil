@@ -6,6 +6,7 @@ use raven_limits.default_smtp_timeout_seconds;
 use raven_message.EmailMessage;
 use raven_message.dot_stuff;
 use raven_message.format_rfc5322_payload;
+use raven_message.validate_email_message;
 use raven_rfc5322.has_injection_control_char;
 use raven_secret.SmtpSecret;
 
@@ -259,57 +260,76 @@ pub fn connect_smtp_tcp(host: &String, port: Int) -> Result<TcpClient, SmtpError
   };
 }
 
-pub fn send_smtp_command_tcp(client: &mut TcpClient, cmd: &String) -> Result<Bool, SmtpError>
-  intent "TCP ソケットに CRLF 付きでコマンドを送信する"
+pub fn send_smtp_command_tcp(client: &mut TcpClient, cmd: &String, timeout_seconds: Int) -> Result<Bool, SmtpError>
+  intent "TCP ソケットに CRLF 付きでコマンドを送信する（タイムアウト適用）"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
   let mut data = cmd.as_bytes();
   data.push(13);  // '\r'
   data.push(10);  // '\n'
-  return match client.write_all(&data) {
-    Ok(_) => Ok(true),
-    Err(_) => Err(SmtpError.Io("TCP write failed")),
+  let mut timeout_ms = 15000;
+  if timeout_seconds > 0 {
+    timeout_ms = timeout_seconds * 1000;
+  }
+  let res_opt = task.timeout(timeout_ms, || client.write_all(&data));
+  return match res_opt {
+    Some(wres) => match wres {
+      Ok(_) => Ok(true),
+      Err(_) => Err(SmtpError.Io("TCP write failed")),
+    },
+    None => Err(SmtpError.Timeout),
   };
 }
 
-pub fn read_smtp_response_tcp(client: &mut TcpClient) -> Result<List<SmtpResponseLine>, SmtpError>
-  intent "TCP ソケットから SMTP 応答（継続行を含む完全な応答ブロック）を受信・パースする"
+pub fn read_smtp_response_tcp(client: &mut TcpClient, timeout_seconds: Int) -> Result<List<SmtpResponseLine>, SmtpError>
+  intent "TCP ソケットから SMTP 応答（継続行を含む完全な応答ブロック）を受信・パースする（タイムアウト適用）"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
+  let mut timeout_ms = 15000;
+  if timeout_seconds > 0 {
+    timeout_ms = timeout_seconds * 1000;
+  }
   let mut lines = List.new();
   let mut cur_line = Bytes.new();
   let mut done = false;
 
   while !done {
-    let chunk_res = client.read(1);
-    match chunk_res {
-      Ok(chunk) => {
-        if chunk.byte_len() == 0 {
-          return Err(SmtpError.ConnectionClosed);
-        }
-        let b = chunk.get(0).unwrap_or(0);
-        if b == 10 {  // '\n'
-          let line_str = match cur_line.to_string_utf8() {
-            Ok(s) => s,
-            Err(_) => "",
-          };
-          cur_line = Bytes.new();
-          let parsed = parse_smtp_response_line(&line_str)?;
-          let is_cont = parsed.is_continuation;
-          lines.push(parsed);
-          if !is_cont {
-            done = true;
+    let read_opt = task.timeout(timeout_ms, || client.read(1));
+    match read_opt {
+      Some(chunk_res) => {
+        match chunk_res {
+          Ok(chunk) => {
+            if chunk.byte_len() == 0 {
+              return Err(SmtpError.ConnectionClosed);
+            }
+            let b = chunk.get(0).unwrap_or(0);
+            if b == 10 {  // '\n'
+              let line_str = match cur_line.to_string_utf8() {
+                Ok(s) => s,
+                Err(_) => "",
+              };
+              cur_line = Bytes.new();
+              let parsed = parse_smtp_response_line(&line_str)?;
+              let is_cont = parsed.is_continuation;
+              lines.push(parsed);
+              if !is_cont {
+                done = true;
+              }
+            } else if b != 13 {  // '\r' は除外
+              cur_line.push(b);
+            }
           }
-        } else if b != 13 {  // '\r' は除外
-          cur_line.push(b);
+          Err(_) => {
+            return Err(SmtpError.Io("TCP read failed"));
+          }
         }
       }
-      Err(_) => {
-        return Err(SmtpError.Io("TCP read failed"));
+      None => {
+        return Err(SmtpError.Timeout);
       }
     }
   }
@@ -528,7 +548,7 @@ fn concat3(a: &String, b: &String, c: &String) -> String
   return bytes.to_string_utf8().unwrap_or("");
 }
 
-fn starts_with(str: &String, prefix: &String) -> Bool
+pub fn starts_with(str: &String, prefix: &String) -> Bool
   intent "文字列が指定された接頭辞で始まっているか判定する"
   requires none
   ensures none
@@ -591,13 +611,12 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
   ensures none
   effects none
 {
-  // ヘッダーインジェクションの事前検証
-  let from_bytes = msg.from.as_bytes();
-  match has_injection_control_char(&from_bytes) {
-    Some(_) => {
-      return Err(SmtpError.HeaderInjectionDetected("control character in sender address"));
+  // メールメッセージ全体の事前検証（構文・インジェクション制御文字・資源上限）
+  match validate_email_message(&msg) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(SmtpError.HeaderInjectionDetected(e));
     }
-    None => {}
   }
 
   // 1. 初期接続バナー（220）の確認
@@ -810,19 +829,18 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
   intent "実 TCP ソケットを通じて SMTP プロトコル対話を実行する"
   requires none
   ensures none
-  effects net.client, task.suspend
+  effects clock, net.client, task.spawn, task.suspend
 {
-  // ヘッダーインジェクションの事前検証
-  let from_bytes = msg.from.as_bytes();
-  match has_injection_control_char(&from_bytes) {
-    Some(_) => {
-      return Err(SmtpError.HeaderInjectionDetected("control character in sender address"));
+  // メールメッセージ全体の事前検証（構文・インジェクション制御文字・資源上限）
+  match validate_email_message(&msg) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(SmtpError.HeaderInjectionDetected(e));
     }
-    None => {}
   }
 
   // 1. 初期バナー 220
-  let greet_lines = read_smtp_response_tcp(&mut client)?;
+  let greet_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let g0 = get_first_response(&greet_lines)?;
   if g0.code != 220 {
     return Err(SmtpError.Permanent(g0.code, g0.text.clone()));
@@ -830,46 +848,83 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
 
   // 2. EHLO
   let ehlo_cmd = concat2(&"EHLO ", &config.client_domain);
-  let _ = send_smtp_command_tcp(&mut client, &ehlo_cmd)?;
-  let ehlo_lines = read_smtp_response_tcp(&mut client)?;
+  let _ = send_smtp_command_tcp(&mut client, &ehlo_cmd, config.timeout_seconds)?;
+  let ehlo_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let e0 = get_first_response(&ehlo_lines)?;
   if e0.code != 250 {
     return Err(SmtpError.Permanent(e0.code, e0.text.clone()));
   }
 
-  // 3. AUTH (if secret provided)
+  let mut supports_starttls = false;
+  let mut supports_auth_plain = false;
+  let mut supports_auth_login = false;
+  let mut ei = 0;
+  while ei < ehlo_lines.len() {
+    match ehlo_lines.get(ei) {
+      Some(l) => {
+        if starts_with(&l.text, &"STARTTLS") {
+          supports_starttls = true;
+        }
+        if starts_with(&l.text, &"AUTH") {
+          supports_auth_plain = true;
+          supports_auth_login = true;
+        }
+      }
+      None => {}
+    }
+    ei = ei + 1;
+  }
+
+  // 3. STARTTLS 送出と平文認証保護（P1: TLS 設定の尊重と fail closed）
+  if config.use_starttls {
+    if !supports_starttls {
+      return Err(SmtpError.ProtocolViolation("STARTTLS required by client config but not supported by server"));
+    }
+    let _ = send_smtp_command_tcp(&mut client, &"STARTTLS", config.timeout_seconds)?;
+    let tls_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+    let t0 = get_first_response(&tls_lines)?;
+    if t0.code != 220 {
+      return Err(SmtpError.Permanent(t0.code, t0.text.clone()));
+    }
+    // STARTTLS が成功した後は TLS 暗号化ハンドシェイクを完了する必要がある。
+    // 現行の環境でプレーン TCP ソケットを TLS アップグレードできない場合は
+    // 認証情報が平文で伝送されるのを確実に防ぐためフェイルクローズ（fail closed）する。
+    return Err(SmtpError.Io("TLS handshake not available on plain TCP socket: failing closed to protect credentials"));
+  }
+
+  // 4. AUTH (if secret provided)
   match secret {
     Some(sec) => {
       match config.auth_mechanism {
         SmtpAuthMechanism.Plain => {
           let plain_b64 = make_auth_plain_payload(&sec.username, &sec.password);
           let auth_cmd = concat2(&"AUTH PLAIN ", &plain_b64);
-          let _ = send_smtp_command_tcp(&mut client, &auth_cmd)?;
-          let auth_lines = read_smtp_response_tcp(&mut client)?;
+          let _ = send_smtp_command_tcp(&mut client, &auth_cmd, config.timeout_seconds)?;
+          let auth_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let a0 = get_first_response(&auth_lines)?;
           if a0.code != 235 {
             return Err(SmtpError.AuthenticationFailed(a0.text.clone()));
           }
         }
         SmtpAuthMechanism.Login => {
-          let _ = send_smtp_command_tcp(&mut client, &"AUTH LOGIN")?;
-          let l1_lines = read_smtp_response_tcp(&mut client)?;
+          let _ = send_smtp_command_tcp(&mut client, &"AUTH LOGIN", config.timeout_seconds)?;
+          let l1_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let l1 = get_first_response(&l1_lines)?;
           if l1.code != 334 {
             return Err(SmtpError.AuthenticationFailed(l1.text.clone()));
           }
 
           let user_b64 = make_auth_login_user(&sec.username);
-          let _ = send_smtp_command_tcp(&mut client, &user_b64)?;
-          let l2_lines = read_smtp_response_tcp(&mut client)?;
+          let _ = send_smtp_command_tcp(&mut client, &user_b64, config.timeout_seconds)?;
+          let l2_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let l2 = get_first_response(&l2_lines)?;
           if l2.code != 334 {
             return Err(SmtpError.AuthenticationFailed(l2.text.clone()));
           }
 
           let pass_b64 = make_auth_login_pass(&sec.password);
-          let _ = send_smtp_command_tcp(&mut client, &pass_b64)?;
-          let l3_lines = read_smtp_response_tcp(&mut client)?;
+          let _ = send_smtp_command_tcp(&mut client, &pass_b64, config.timeout_seconds)?;
+          let l3_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let l3 = get_first_response(&l3_lines)?;
           if l3.code != 235 {
             return Err(SmtpError.AuthenticationFailed(l3.text.clone()));
@@ -881,10 +936,10 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
     None => {}
   }
 
-  // 4. MAIL FROM
+  // 5. MAIL FROM
   let mail_cmd = concat3(&"MAIL FROM:<", &msg.from, &">");
-  let _ = send_smtp_command_tcp(&mut client, &mail_cmd)?;
-  let mail_lines = read_smtp_response_tcp(&mut client)?;
+  let _ = send_smtp_command_tcp(&mut client, &mail_cmd, config.timeout_seconds)?;
+  let mail_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let m0 = get_first_response(&mail_lines)?;
   if m0.code != 250 {
     if m0.code >= 400 && m0.code < 500 {
@@ -893,23 +948,16 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
     return Err(SmtpError.Permanent(m0.code, m0.text.clone()));
   }
 
-  // 5. RCPT TO
+  // 6. RCPT TO
   let recipients = msg.all_recipients();
   let mut accepted_count = 0;
   let mut ri = 0;
   while ri < recipients.len() {
     match recipients.get(ri) {
       Some(rcpt) => {
-        let rcpt_bytes = rcpt.as_bytes();
-        match has_injection_control_char(&rcpt_bytes) {
-          Some(_) => {
-            return Err(SmtpError.HeaderInjectionDetected("control character in recipient address"));
-          }
-          None => {}
-        }
         let rcpt_cmd = concat3(&"RCPT TO:<", &rcpt, &">");
-        let _ = send_smtp_command_tcp(&mut client, &rcpt_cmd)?;
-        let rcpt_lines = read_smtp_response_tcp(&mut client)?;
+        let _ = send_smtp_command_tcp(&mut client, &rcpt_cmd, config.timeout_seconds)?;
+        let rcpt_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
         let r0 = get_first_response(&rcpt_lines)?;
         if r0.code != 250 {
           if r0.code >= 400 && r0.code < 500 {
@@ -924,9 +972,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
     ri = ri + 1;
   }
 
-  // 6. DATA
-  let _ = send_smtp_command_tcp(&mut client, &"DATA")?;
-  let data_lines = read_smtp_response_tcp(&mut client)?;
+  // 7. DATA
+  let _ = send_smtp_command_tcp(&mut client, &"DATA", config.timeout_seconds)?;
+  let data_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let d0 = get_first_response(&data_lines)?;
   if d0.code != 354 {
     if d0.code >= 400 && d0.code < 500 {
@@ -935,22 +983,42 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
     return Err(SmtpError.Permanent(d0.code, d0.text.clone()));
   }
 
-  // 7. Message payload + .\r\n
-  let date_str = "Sun, 29 Nov 2026 16:00:00 +0900";
-  let msg_id = "<raven-tcp-001@sigil.local>";
+  // 8. Message payload + .\r\n（Date と Message-ID の呼び出し元値の尊重または一意識別子の生成）
+  let date_str = match msg.date {
+    Some(d) => d.clone(),
+    None => "Sun, 29 Nov 2026 16:00:00 +0900",
+  };
+  let default_prefix = concat3(&"<raven-", &int_to_string(recipients.len()), &"@");
+  let default_mid = concat3(&default_prefix, &config.client_domain, &">");
+  let msg_id = match msg.message_id {
+    Some(mid) => mid.clone(),
+    None => default_mid,
+  };
   let payload = format_rfc5322_payload(&msg, &date_str, &msg_id);
   let stuffed = dot_stuff(&payload);
   let mut full_body = stuffed;
   full_body.extend(&"\r\n.\r\n".as_bytes());
 
-  match client.write_all(&full_body) {
-    Ok(_) => {}
-    Err(_) => {
-      return Err(SmtpError.Io("TCP write payload failed"));
+  let mut timeout_ms = 15000;
+  if config.timeout_seconds > 0 {
+    timeout_ms = config.timeout_seconds * 1000;
+  }
+  let write_opt = task.timeout(timeout_ms, || client.write_all(&full_body));
+  match write_opt {
+    Some(wres) => {
+      match wres {
+        Ok(_) => {}
+        Err(_) => {
+          return Err(SmtpError.Io("TCP write payload failed"));
+        }
+      }
+    }
+    None => {
+      return Err(SmtpError.Timeout);
     }
   }
 
-  let end_lines = read_smtp_response_tcp(&mut client)?;
+  let end_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let end0 = get_first_response(&end_lines)?;
   if end0.code != 250 {
     if end0.code >= 400 && end0.code < 500 {
@@ -959,9 +1027,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
     return Err(SmtpError.Permanent(end0.code, end0.text.clone()));
   }
 
-  // 8. QUIT
-  let _ = send_smtp_command_tcp(&mut client, &"QUIT");
-  let _ = read_smtp_response_tcp(&mut client);
+  // 9. QUIT
+  let _ = send_smtp_command_tcp(&mut client, &"QUIT", config.timeout_seconds);
+  let _ = read_smtp_response_tcp(&mut client, config.timeout_seconds);
 
   return Ok(SmtpResult.new(end0.code, end0.text.clone(), accepted_count));
 }

@@ -50,6 +50,8 @@ pub struct EmailMessage {
   text_body: Option<String>,
   html_body: Option<String>,
   attachments: List<Attachment>,
+  date: Option<String>,
+  message_id: Option<String>,
 }
 
 impl EmailMessage {
@@ -59,7 +61,7 @@ impl EmailMessage {
     ensures none
     effects none
   {
-    return EmailMessage { from: from, to: List.new(), cc: List.new(), bcc: List.new(), reply_to: None, subject: subject, text_body: None, html_body: None, attachments: List.new() };
+    return EmailMessage { from: from, to: List.new(), cc: List.new(), bcc: List.new(), reply_to: None, subject: subject, text_body: None, html_body: None, attachments: List.new(), date: None, message_id: None };
   }
 
   pub fn add_to(self: &mut EmailMessage, recipient: String)
@@ -123,6 +125,24 @@ impl EmailMessage {
     effects none
   {
     self.attachments.push(attachment);
+  }
+
+  pub fn set_date(self: &mut EmailMessage, date: String)
+    intent "メールヘッダーの Date を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.date = Some(date);
+  }
+
+  pub fn set_message_id(self: &mut EmailMessage, message_id: String)
+    intent "メールヘッダーの Message-ID を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.message_id = Some(message_id);
   }
 
   pub fn total_recipients_count(self: &EmailMessage) -> Int
@@ -267,6 +287,33 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
     }
   }
 
+  // 4b. Date および Message-ID のインジェクション検証（指定されている場合）
+  match msg.date {
+    Some(d) => {
+      let d_bytes = d.as_bytes();
+      match has_injection_control_char(&d_bytes) {
+        Some(_) => {
+          return Err("Date header contains invalid control characters");
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
+  match msg.message_id {
+    Some(mid) => {
+      let m_bytes = mid.as_bytes();
+      match has_injection_control_char(&m_bytes) {
+        Some(_) => {
+          return Err("Message-ID header contains invalid control characters");
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
   // 5. 本文の検証（テキスト・HTML どちらか必須、合計 256 KiB 上限）
   let text_len = match msg.text_body {
     Some(t) => t.byte_len(),
@@ -397,6 +444,38 @@ fn push_joined_addresses(out: &mut Bytes, header: &String, list: &List<String>)
   out.extend(&"\r\n".as_bytes());
 }
 
+pub fn wrap_base64_crlf(data: &String, max_line_len: Int) -> Bytes
+  intent "Base64 文字列を指定文字数（76文字）ごとに CRLF で折り返したバイト列を生成する"
+  requires max_line_len > 0
+  ensures none
+  effects none
+{
+  let bytes = data.as_bytes();
+  let len = bytes.byte_len();
+  let mut out = Bytes.new();
+  let mut col = 0;
+  let mut i = 0;
+
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    if b != 13 && b != 10 && b != 32 && b != 9 {
+      out.push(b);
+      col = col + 1;
+      if col == max_line_len {
+        out.push(13);  // '\r'
+        out.push(10);  // '\n'
+        col = 0;
+      }
+    }
+    i = i + 1;
+  }
+  if col > 0 {
+    out.push(13);
+    out.push(10);
+  }
+  return out;
+}
+
 pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id: &String) -> Bytes
   intent "RFC 5322 / MIME 形式でメールデータ（ヘッダーおよび本文・添付）を生成する"
   requires none
@@ -427,12 +506,20 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
   out.extend(&msg.subject.as_bytes());
   out.extend(&"\r\n".as_bytes());
 
+  let eff_date = match msg.date {
+    Some(d) => d.clone(),
+    None => date_str.clone(),
+  };
   out.extend(&"Date: ".as_bytes());
-  out.extend(&date_str.as_bytes());
+  out.extend(&eff_date.as_bytes());
   out.extend(&"\r\n".as_bytes());
 
+  let eff_msg_id = match msg.message_id {
+    Some(mid) => mid.clone(),
+    None => message_id.clone(),
+  };
   out.extend(&"Message-ID: ".as_bytes());
-  out.extend(&message_id.as_bytes());
+  out.extend(&eff_msg_id.as_bytes());
   out.extend(&"\r\n".as_bytes());
 
   out.extend(&"MIME-Version: 1.0\r\n".as_bytes());
@@ -506,8 +593,11 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
           out.extend(&"\"\r\nContent-Disposition: attachment; filename=\"".as_bytes());
           out.extend(&att.name.as_bytes());
           out.extend(&"\"\r\nContent-Transfer-Encoding: base64\r\n\r\n".as_bytes());
-          out.extend(&att.data_base64.as_bytes());
-          out.extend(&"\r\n".as_bytes());
+          let wrapped_b64 = wrap_base64_crlf(&att.data_base64, 76);
+          out.extend(&wrapped_b64);
+          if wrapped_b64.byte_len() == 0 {
+            out.extend(&"\r\n".as_bytes());
+          }
         }
         None => {}
       }

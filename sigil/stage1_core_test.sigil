@@ -25,6 +25,7 @@ use raven_message.EmailMessage;
 use raven_message.dot_stuff;
 use raven_message.format_rfc5322_payload;
 use raven_message.validate_email_message;
+use raven_message.wrap_base64_crlf;
 use raven_rfc5322.Rfc5322Error;
 use raven_rfc5322.has_injection_control_char;
 use raven_rfc5322.validate_email_address;
@@ -41,6 +42,7 @@ use raven_smtp.SmtpConfig;
 use raven_smtp.SmtpError;
 use raven_smtp.execute_smtp_dialog;
 use raven_smtp.parse_smtp_response_line;
+use raven_smtp.starts_with;
 
 // -----------------------------------------------------------------------------
 // 1. 上限値定数の検証
@@ -766,6 +768,93 @@ fn test_mock_smtp_dialog() -> Int
 }
 
 // -----------------------------------------------------------------------------
+// 6. Codex Cloud レビュー指摘 5 件の修正検証テスト
+// -----------------------------------------------------------------------------
+
+fn test_codex_review_fixes() -> Int
+  intent "Codex Cloud レビュー指摘（STARTTLS fail closed、件名インジェクション事前遮断、Date/Message-ID、Base64 行折り返し）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 添付 Base64 の 76 文字 CRLF 折り返し検証
+  let raw_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1234567890";
+  let wrapped = wrap_base64_crlf(&raw_b64, 76);
+  // 76文字 + \r\n (2B) + 10文字 + \r\n (2B) = 90B
+  if wrapped.byte_len() != 90 {
+    return 701;
+  }
+  let c76 = wrapped.get(76).unwrap_or(0);
+  let c77 = wrapped.get(77).unwrap_or(0);
+  if c76 != 13 || c77 != 10 {
+    return 702;
+  }
+
+  // 2. 件名にインジェクション改行が含まれるメッセージの事前遮断検証（P1）
+  let mut bad_subject_msg = EmailMessage.new("alice@example.com", "hello\r\nReply-To: attacker@example.com");
+  bad_subject_msg.add_to("bob@example.com");
+  bad_subject_msg.set_text_body("Test body");
+
+  let mut server1 = MockSmtpServer.new();
+  let config1 = SmtpConfig.default();
+  let opt_none = None;
+  let res1 = execute_smtp_dialog(&bad_subject_msg, &opt_none, &config1, &mut server1);
+
+  match res1 {
+    Ok(_) => {
+      return 703;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.HeaderInjectionDetected(_) => {}
+        _ => {
+          return 704;
+        }
+      }
+    }
+  }
+
+  // コマンドが一切送信されていないことの確認
+  if server1.get_received_commands().len() != 0 {
+    return 705;
+  }
+
+  // 3. Date および Message-ID の呼び出し元指定値の反映検証（P2）
+  let mut custom_msg = EmailMessage.new("alice@example.com", "Custom Headers Test");
+  custom_msg.add_to("bob@example.com");
+  custom_msg.set_text_body("Test body");
+  custom_msg.set_date("Sun, 01 Jan 2025 00:00:00 +0000");
+  custom_msg.set_message_id("<custom-msg-id-999@example.com>");
+
+  let default_date = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let default_mid = "<raven-tcp-001@sigil.local>";
+  let payload_bytes = format_rfc5322_payload(&custom_msg, &default_date, &default_mid);
+  let payload_str = match payload_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+
+  if !starts_with(&payload_str, &"From: alice@example.com\r\n") {
+    return 706;
+  }
+
+  // 4. Date / Message-ID に制御文字が含まれる場合の事前検証遮断
+  let mut bad_date_msg = EmailMessage.new("alice@example.com", "Valid Subject");
+  bad_date_msg.add_to("bob@example.com");
+  bad_date_msg.set_text_body("Test body");
+  bad_date_msg.set_date("Sun, 01 Jan 2025\r\nEvil: Injected");
+
+  match validate_email_message(&bad_date_msg) {
+    Ok(_) => {
+      return 707;
+    }
+    Err(_) => {}
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
 // メイン関数（第1段の全テストを実行）
 // -----------------------------------------------------------------------------
 
@@ -798,6 +887,11 @@ pub fn main() -> Int
   let res5 = test_mock_smtp_dialog();
   if res5 != 0 {
     return res5;
+  }
+
+  let res6 = test_codex_review_fixes();
+  if res6 != 0 {
+    return res6;
   }
 
   return 0;

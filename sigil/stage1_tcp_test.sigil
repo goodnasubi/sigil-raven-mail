@@ -64,7 +64,7 @@ pub fn main() -> Int
   intent "ループバック SMTP サーバーに対する実 TCP 配信対話を検証する"
   requires none
   ensures none
-  effects fs, net.client, task.suspend
+  effects clock, fs, net.client, task.spawn, task.suspend
 {
   let mut port = 0;
   match read_mock_port() {
@@ -80,9 +80,9 @@ pub fn main() -> Int
   match connect_smtp_tcp(&host, port) {
     Ok(c) => {
       let mut client = c;
-      let mut msg = EmailMessage.new("alice@example.com", "TCP Live SMTP Test");
-      msg.add_to("bob@example.com");
-      msg.set_text_body("Live SMTP test over loopback TCP socket.");
+      let mut bad_msg = EmailMessage.new("alice@example.com", "hello\r\nReply-To: attacker@example.com");
+      bad_msg.add_to("bob@example.com");
+      bad_msg.set_text_body("Live SMTP test over loopback TCP socket.");
 
       let mut pw_bytes = Bytes.new();
       pw_bytes.extend(&"alice_pw".as_bytes());
@@ -90,6 +90,29 @@ pub fn main() -> Int
       let opt_secret = Some(secret);
 
       let config = SmtpConfig.with_auth(SmtpAuthMechanism.Plain, false);
+
+      // 不正な件名を含むメッセージが、TCP ソケットに何も送信することなく事前遮断されることを検証
+      let bad_res = execute_smtp_tcp_dialog(&mut client, &bad_msg, &opt_secret, &config);
+      match bad_res {
+        Ok(_) => {
+          return 607;
+        }
+        Err(e) => {
+          match e {
+            SmtpError.HeaderInjectionDetected(_) => {}
+            _ => {
+              return 608;
+            }
+          }
+        }
+      }
+
+      // 正常メッセージの構築（呼び出し元からの一意 Date / Message-ID 指定）
+      let mut msg = EmailMessage.new("alice@example.com", "TCP Live SMTP Test");
+      msg.add_to("bob@example.com");
+      msg.set_text_body("Live SMTP test over loopback TCP socket.");
+      msg.set_date("Sun, 29 Nov 2026 17:00:00 +0900");
+      msg.set_message_id("<raven-tcp-live-001@sigil.local>");
 
       let res = execute_smtp_tcp_dialog(&mut client, &msg, &opt_secret, &config);
 
