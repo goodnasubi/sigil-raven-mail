@@ -996,6 +996,97 @@ fn test_codex_rereview_fixes() -> Int
 }
 
 // -----------------------------------------------------------------------------
+// 8. Codex Cloud 再々レビュー指摘 3 件（受信者折り返し・非ASCII件名符号化・添付名エスケープ/RFC2231）の検証テスト
+// -----------------------------------------------------------------------------
+
+fn test_codex_round3_fixes() -> Int
+  intent "Codex Cloud 再々レビュー指摘（Toヘッダ折り返し・非ASCII件名符号化・添付名エスケープ/RFC 2231）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let date_str = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let mid_str = "<raven-test-r3@sigil.local>";
+
+  // 1. 50件の宛先による To ヘッダー折り返し検証
+  let mut multi_to_msg = EmailMessage.new("alice@example.com", "Recipient Folding Test");
+  let mut ui = 0;
+  while ui < 50 {
+    multi_to_msg.add_to("long_recipient_address_for_testing_folding@example.com");
+    ui = ui + 1;
+  }
+  multi_to_msg.set_text_body("Testing recipient folding");
+  let multi_payload = format_rfc5322_payload(&multi_to_msg, &date_str, &mid_str);
+
+  // ペイロード内の各行が 1000 オクテット（推奨行長として 80 オクテット程度）を超えないことの検証
+  let mut cur_len = 0;
+  let mut max_len = 0;
+  let mut pi = 0;
+  let plen = multi_payload.byte_len();
+  while pi < plen {
+    let b = multi_payload.get(pi).unwrap_or(0);
+    if b == 10 {
+      if cur_len > max_len {
+        max_len = cur_len;
+      }
+      cur_len = 0;
+    } else {
+      cur_len = cur_len + 1;
+    }
+    pi = pi + 1;
+  }
+  if max_len > 998 {
+    return 901;
+  }
+  // To ヘッダーが折り返し文字列 ",\r\n " を含んでいることの確認
+  let fold_needle = ",\r\n ".as_bytes();
+  if !bytes_contains(&multi_payload, &fold_needle) {
+    return 902;
+  }
+
+  // 2. 非 ASCII 件名（「こんにちは」）の RFC 2047 encoded-word 符号化検証
+  let mut ja_msg = EmailMessage.new("alice@example.com", "こんにちは");
+  ja_msg.add_to("bob@example.com");
+  ja_msg.set_text_body("Japanese Subject Test");
+  let ja_payload = format_rfc5322_payload(&ja_msg, &date_str, &mid_str);
+
+  // "Subject: =?UTF-8?B?44GT44KT44Gr44Gh44Gv?=\r\n" が含まれていること
+  let ja_subject_needle = "Subject: =?UTF-8?B?44GT44KT44Gr44Gh44Gv?=\r\n".as_bytes();
+  if !bytes_contains(&ja_payload, &ja_subject_needle) {
+    return 903;
+  }
+
+  // 生の "こんにちは" バイト列がそのまま Subject 行として出力されていないことの確認
+  let raw_ja_needle = "Subject: こんにちは\r\n".as_bytes();
+  if bytes_contains(&ja_payload, &raw_ja_needle) {
+    return 904;
+  }
+
+  // 3. 添付ファイル名のエスケープ（引用符・バックスラッシュ）および非 ASCII 添付名の RFC 2231 符号化検証
+  let mut esc_att_msg = EmailMessage.new("alice@example.com", "Attachment Escape Test");
+  esc_att_msg.add_to("bob@example.com");
+  esc_att_msg.set_text_body("Attachment Test");
+  esc_att_msg.add_attachment(Attachment.new("report\"final\\test.txt", "text/plain", "ZGF0YQ=="));
+  esc_att_msg.add_attachment(Attachment.new("仕様書.pdf", "application/pdf", "ZGF0YQ=="));
+  let att_payload = format_rfc5322_payload(&esc_att_msg, &date_str, &mid_str);
+
+  // report"final\test.txt の引用符・バックスラッシュがエスケープされていること
+  let esc_name_needle = "filename=\"report\\\"final\\\\test.txt\"".as_bytes();
+  if !bytes_contains(&att_payload, &esc_name_needle) {
+    return 905;
+  }
+
+  // 仕様書.pdf の RFC 2231 パラメータが含まれていること
+  // "仕様書.pdf" の UTF-8 パーセントエンコードは "%E4%BB%95%E6%A7%98%E6%9B%B8.pdf"
+  let rfc2231_needle = "filename*=UTF-8''%E4%BB%95%E6%A7%98%E6%9B%B8.pdf".as_bytes();
+  if !bytes_contains(&att_payload, &rfc2231_needle) {
+    return 906;
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
 // メイン関数（第1段の全テストを実行）
 // -----------------------------------------------------------------------------
 
@@ -1038,6 +1129,11 @@ pub fn main() -> Int
   let res7 = test_codex_rereview_fixes();
   if res7 != 0 {
     return res7;
+  }
+
+  let res8 = test_codex_round3_fixes();
+  if res8 != 0 {
+    return res8;
   }
 
   return 0;

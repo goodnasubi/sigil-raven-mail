@@ -428,14 +428,30 @@ fn push_joined_addresses(out: &mut Bytes, header: &String, list: &List<String>)
   }
   out.extend(&header.as_bytes());
   out.extend(&": ".as_bytes());
+
+  let mut current_line_len = header.byte_len() + 2;
   let mut i = 0;
   while i < list.len() {
     match list.get(i) {
       Some(addr) => {
-        if i > 0 {
-          out.extend(&", ".as_bytes());
+        let addr_bytes = addr.as_bytes();
+        let addr_len = addr_bytes.byte_len();
+
+        if i == 0 {
+          out.extend(&addr_bytes);
+          current_line_len = current_line_len + addr_len;
+        } else {
+          // 次のアドレスを追加したときに 76 文字（SMTP 1000制限より遥かに安全な推奨行長）を超えるなら CRLF + 空白 で折り返す
+          if current_line_len + 2 + addr_len > 76 {
+            out.extend(&",\r\n ".as_bytes());
+            out.extend(&addr_bytes);
+            current_line_len = 1 + addr_len;
+          } else {
+            out.extend(&", ".as_bytes());
+            out.extend(&addr_bytes);
+            current_line_len = current_line_len + 2 + addr_len;
+          }
         }
-        out.extend(&addr.as_bytes());
       }
       None => {}
     }
@@ -559,6 +575,172 @@ pub fn encode_body_base64(body: &String) -> Bytes
   return wrap_base64_crlf(&b64_str, 76);
 }
 
+pub fn has_non_ascii(bytes: &Bytes) -> Bool
+  intent "バイト列に非 ASCII バイト（128 以上）が含まれているかを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let len = bytes.byte_len();
+  let mut i = 0;
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    if b >= 128 {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn slice_bytes(src: &Bytes, start: Int, end: Int) -> Bytes
+  intent "バイト列の部分スライスを複製して返す"
+  requires start >= 0 && end >= start && end <= src.byte_len()
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  let mut i = start;
+  while i < end {
+    out.push(src.get(i).unwrap_or(0));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn write_subject_header(out: &mut Bytes, subject: &String)
+  intent "Subject ヘッダーを出力する。非 ASCII 文字を含む場合は RFC 2047 encoded-word 形式で折り返して出力する"
+  requires none
+  ensures none
+  effects none
+{
+  let s_bytes = subject.as_bytes();
+  if !has_non_ascii(&s_bytes) {
+    out.extend(&"Subject: ".as_bytes());
+    out.extend(&s_bytes);
+    out.extend(&"\r\n".as_bytes());
+    return;
+  }
+
+  out.extend(&"Subject: ".as_bytes());
+  let len = s_bytes.byte_len();
+  let mut i = 0;
+  let mut is_first = true;
+
+  while i < len {
+    let mut chunk_end = i + 36;
+    if chunk_end > len {
+      chunk_end = len;
+    } else {
+      // UTF-8 後続バイト (10xxxxxx, 即ち (b & 192) == 128) の途中で切れないよう調整
+      let mut adjust = true;
+      while adjust && chunk_end > i {
+        let b = s_bytes.get(chunk_end).unwrap_or(0);
+        if (b & 192) != 128 {
+          adjust = false;
+        } else {
+          chunk_end = chunk_end - 1;
+        }
+      }
+      if chunk_end == i {
+        chunk_end = i + 1;
+        let mut forward = true;
+        while forward && chunk_end < len {
+          let b = s_bytes.get(chunk_end).unwrap_or(0);
+          if (b & 192) != 128 {
+            forward = false;
+          } else {
+            chunk_end = chunk_end + 1;
+          }
+        }
+      }
+    }
+
+    let chunk = slice_bytes(&s_bytes, i, chunk_end);
+    let b64 = encode_base64(&chunk);
+    let b64_str = match b64.to_string_utf8() {
+      Ok(s) => s,
+      Err(_) => "",
+    };
+
+    if !is_first {
+      out.extend(&"\r\n ".as_bytes());
+    }
+    out.extend(&"=?UTF-8?B?".as_bytes());
+    out.extend(&b64_str.as_bytes());
+    out.extend(&"?=".as_bytes());
+
+    is_first = false;
+    i = chunk_end;
+  }
+  out.extend(&"\r\n".as_bytes());
+}
+
+pub fn escape_mime_param(name: &String) -> Bytes
+  intent "MIME パラメータ値内の二重引用符とバックスラッシュをエスケープする"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = name.as_bytes();
+  let len = bytes.byte_len();
+  let mut out = Bytes.new();
+  let mut i = 0;
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    if b == 34 || b == 92 {
+      out.push(92);
+    }
+    out.push(b);
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn is_rfc2231_attr_char(b: Int) -> Bool
+  intent "RFC 2231 / RFC 5987 の attr-char かどうかを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+    return true;
+  }
+  if b == 33 || b == 35 || b == 36 || b == 38 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 126 {
+    return true;
+  }
+  return false;
+}
+
+pub fn encode_rfc2231_value(text: &String) -> Bytes
+  intent "ファイル名を RFC 2231 UTF-8'' パーセントエンコード形式に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let hex_chars = "0123456789ABCDEF".as_bytes();
+  let mut out = Bytes.new();
+  out.extend(&"UTF-8''".as_bytes());
+
+  let bytes = text.as_bytes();
+  let len = bytes.byte_len();
+  let mut i = 0;
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    if is_rfc2231_attr_char(b) {
+      out.push(b);
+    } else {
+      out.push(37);  // '%'
+      let hi = b >> 4 & 15;
+      let lo = b & 15;
+      out.push(hex_chars.get(hi).unwrap_or(48));
+      out.push(hex_chars.get(lo).unwrap_or(48));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
 fn write_body_part(out: &mut Bytes, content_type: &String, body: &String)
   intent "本文パートのヘッダー（Content-Type および Content-Transfer-Encoding: base64）と正規化符号化された本文を出力する"
   requires none
@@ -645,9 +827,7 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
     None => {}
   }
 
-  out.extend(&"Subject: ".as_bytes());
-  out.extend(&msg.subject.as_bytes());
-  out.extend(&"\r\n".as_bytes());
+  write_subject_header(&mut out, &msg.subject);
 
   let eff_date = match msg.date {
     Some(d) => d.clone(),
@@ -688,15 +868,32 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
     while ai < att_len {
       match msg.attachments.get(ai) {
         Some(att) => {
+          let escaped_name = escape_mime_param(&att.name);
+          let name_bytes = att.name.as_bytes();
+          let has_non_ascii_name = has_non_ascii(&name_bytes);
+
           out.extend(&"--".as_bytes());
           out.extend(&mixed_boundary.as_bytes());
           out.extend(&"\r\nContent-Type: ".as_bytes());
           out.extend(&att.content_type.as_bytes());
           out.extend(&"; name=\"".as_bytes());
-          out.extend(&att.name.as_bytes());
-          out.extend(&"\"\r\nContent-Disposition: attachment; filename=\"".as_bytes());
-          out.extend(&att.name.as_bytes());
-          out.extend(&"\"\r\nContent-Transfer-Encoding: base64\r\n\r\n".as_bytes());
+          out.extend(&escaped_name);
+          out.push(34);
+          if has_non_ascii_name {
+            let rfc2231_name = encode_rfc2231_value(&att.name);
+            out.extend(&";\r\n name*=".as_bytes());
+            out.extend(&rfc2231_name);
+          }
+
+          out.extend(&"\r\nContent-Disposition: attachment; filename=\"".as_bytes());
+          out.extend(&escaped_name);
+          out.push(34);
+          if has_non_ascii_name {
+            let rfc2231_name = encode_rfc2231_value(&att.name);
+            out.extend(&";\r\n filename*=".as_bytes());
+            out.extend(&rfc2231_name);
+          }
+          out.extend(&"\r\nContent-Transfer-Encoding: base64\r\n\r\n".as_bytes());
           let wrapped_b64 = wrap_base64_crlf(&att.data_base64, 76);
           out.extend(&wrapped_b64);
           if wrapped_b64.byte_len() == 0 {
