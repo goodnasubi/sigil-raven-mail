@@ -3,10 +3,12 @@ module raven_envelope
   trust none
 
 use raven_limits.max_envelope_bytes;
+use raven_limits.max_recipients_count;
 use raven_message.Attachment;
 use raven_message.EmailMessage;
 
 pub enum EnvelopeError {
+  TooManyRecipients,
   Invalid,
 }
 
@@ -91,12 +93,28 @@ pub fn parse_envelope(payload: &Bytes) -> Result<Envelope, EnvelopeError>
     return Err(EnvelopeError.Invalid);
   }
   let document = json.parse(&payload).map_err(|ignored| EnvelopeError.Invalid)?;
+  return decode_envelope(&document, None);
+}
+
+pub fn decode_envelope(document: &JsonValue, assigned_id: Option<String>) -> Result<Envelope, EnvelopeError>
+  intent "JSON 封筒を解釈し、HTTP ではサーバーが採番した ID を使う。"
+  requires none
+  ensures none
+  effects none
+{
   let nodes = document.nodes();
   match nodes.get(document.root()) {
     Some(root) => {
       match root {
         JsonNode.Object(fields) => {
-          let mail_id = required_string(field(&nodes, &fields, &"mail_id"))?;
+          let supplied_id = field(&nodes, &fields, &"mail_id");
+          if assigned_id.is_some() && supplied_id.is_some() {
+            return Err(EnvelopeError.Invalid);
+          }
+          let mail_id = match assigned_id {
+            Some(id) => id,
+            None => required_string(supplied_id)?,
+          };
           let key = optional_string(field(&nodes, &fields, &"idempotency_key"))?;
           return Ok(Envelope { fields: fields.clone(), nodes: nodes, mail_id: mail_id, idempotency_key: key });
         }
@@ -108,16 +126,15 @@ pub fn parse_envelope(payload: &Bytes) -> Result<Envelope, EnvelopeError>
   return Err(EnvelopeError.Invalid);
 }
 
-fn recipients(message: &mut EmailMessage, envelope: &Envelope, name: &String) -> Result<Bool, EnvelopeError>
+fn recipients(message: &mut EmailMessage, nodes: &List<JsonNode>, items: &List<Int>, name: &String) -> Result<Bool, EnvelopeError>
   intent "To、Cc、Bcc の配列をメッセージに移す。"
   requires none
   ensures none
   effects none
 {
-  let items = array(field(&envelope.nodes, &envelope.fields, &name))?;
   let mut i = 0;
   while i < items.len() {
-    let address = required_string(envelope.nodes.get(items.get(i).map(|item| item + 0).unwrap_or(-1)).map(|node| node.clone()))?;
+    let address = required_string(nodes.get(items.get(i).map(|item| item + 0).unwrap_or(-1)).map(|node| node.clone()))?;
     if name == "to" {
       message.add_to(address);
     } else if name == "cc" {
@@ -156,10 +173,16 @@ pub fn decode_message(envelope: &Envelope) -> Result<EmailMessage, EnvelopeError
   ensures none
   effects none
 {
+  let to = array(field(&envelope.nodes, &envelope.fields, &"to"))?;
+  let cc = array(field(&envelope.nodes, &envelope.fields, &"cc"))?;
+  let bcc = array(field(&envelope.nodes, &envelope.fields, &"bcc"))?;
+  if to.len() + cc.len() + bcc.len() > max_recipients_count() {
+    return Err(EnvelopeError.TooManyRecipients);
+  }
   let mut message = EmailMessage.new(required_string(field(&envelope.nodes, &envelope.fields, &"from"))?, required_string(field(&envelope.nodes, &envelope.fields, &"subject"))?);
-  let _ = recipients(&mut message, &envelope, &"to")?;
-  let _ = recipients(&mut message, &envelope, &"cc")?;
-  let _ = recipients(&mut message, &envelope, &"bcc")?;
+  let _ = recipients(&mut message, &envelope.nodes, &to, &"to")?;
+  let _ = recipients(&mut message, &envelope.nodes, &cc, &"cc")?;
+  let _ = recipients(&mut message, &envelope.nodes, &bcc, &"bcc")?;
   match optional_string(field(&envelope.nodes, &envelope.fields, &"reply_to"))? {
     Some(value) => {
       message.set_reply_to(value);

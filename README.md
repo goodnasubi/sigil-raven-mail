@@ -52,11 +52,44 @@ Sigil リポジトリの `docs/decisions/0071-raven-mail.md`（決定 1〜7）�
 - Herald は DLQ を元のストア内の `DeadLettered` 状態として保持します。Raven は NACK 後と次回ポーリング時にこの状態を照合します。Herald の TCP v1 はキュー全体の件数だけを公開するため、このワーカーはジョブ単位の状態を参照できる同一プロセス内のストアを使用します。
 - 呼び出し元は SMTP 対話全体をカバーするリース時間を指定し、定期的に `work_one` を呼び出します。保存結果が不明な場合は、永続キューと送信記録を開き直してから処理を再開します。
 
+### 第4段（Issue #8: HTTP 入口と認証）
+
+Raven の HTTP サーバーは `127.0.0.1` で待ち受けます。sigix の設定で `/mail/` を Raven に転送します。同期試行を使う場合は sigix の `read_timeout_ms` を 15 秒より長く設定します。以下は既定と同じ 30 秒の例です。
+
+```json
+{
+  "listen": "127.0.0.1:8080",
+  "read_timeout_ms": 30000,
+  "routes": [
+    { "prefix": "/mail/", "type": "proxy", "backends": ["127.0.0.1:8081"] }
+  ]
+}
+```
+
+- `POST /mail/send` は第3段と同じ JSON フィールドを受け付け、Raven が `mail_id` を発行します。受付済みの応答は `202 Accepted` と `{"mail_id":"…"}` です。受け付けた封筒は同じプロセス内の Herald ワーカーが配信します。
+- `POST /mail/send?sync=true` は SMTP を最大 15 秒試行します。配信成功は `200 OK` と `mail_id`、中継失敗は `502 Bad Gateway`、試行時間切れは `504 Gateway Timeout` です。冪等キーに対応する記録がある場合は保存済みの結果を使い、配信待ちや処理中なら元の ID と `202` を返します。
+- Rune が発行した `Authorization: Bearer …` を ADR 0037 の検証器で検証します。対象 audience は `raven-mail` です。欠落・不正・期限切れ・他 audience のトークンは `401`、正しく認証された主体が許可リストに無い場合は `403` です。
+- 宛先 To / Cc / Bcc 合計が 50 件を超えるか、受信 JSON またはキュー投入用 JSON が 768 KiB を超える場合は `413` です。送信者・件名・本文・添付は既存のメッセージ検証を通し、不正な値は `400` を返します。sigix と Raven の HTTP 転送時の上限は 1 MiB です。Raven は JSON 解析前に受信 JSON の 768 KiB 上限を適用します。
+
+起動用のソースルートには Raven の `sigil/*.sigil`（試験用エントリを除く）、固定版の sigil-db の `db/` と Herald の `herald_queue.sigil`・`herald_persistence.sigil` を配置します。
+
+```sh
+sigil build --raw-argv --root "$source_root" "$source_root/raven_http_server.sigil" main -o raven-http
+./raven-http 8081 /var/lib/raven/queue /var/lib/raven/records 127.0.0.1 2525 \
+  /run/raven/smtp /run/raven/audience-key "$allowed_rune_subject"
+```
+
+末尾に許可する Rune 主体（`u` と利用者 ID の16進表記）を 1 件以上並べます。audience 鍵は Rune と共有する 32 バイトの生データで、SMTP 資格情報とともに 0600 等のファイルで用意し、パスを渡します。認証なしのループバック SMTP リレーを使う場合は、リレーのホストを `127.0.0.1`、SMTP 資格情報のパスを `-` にします。既存の SMTP クライアントは STARTTLS ハンドシェイクが必要な接続を安全側で拒否するため、現状の実配送には外部 SMTP への TLS と認証を担うローカルリレーが必要です。
+
+起動エラーは終了コード `2`（設定・永続ストア）または `3`（待受）、ワーカー停止は `4` です。同一プロセスがキューと送信記録の両方を所有し、ワーカー停止時は同じディレクトリで再起動します。
+
 | 使用する段 | 部品 | 固定コミット |
 |---|---|---|
-| 第1段〜第3段 | Sigil コンパイラと標準ライブラリ | `7b34fae86e95624e26fb86a4d3c77a0af54a9de6` |
-| 第2段・第3段 | sigil-db | `9483e36f08c35bfc62b3beeb008a531887506037` |
-| 第3段 | sigil-herald-queue | `c02dd0db5c52d3f5fe455d975c9c11d824b4de42` |
+| 第1段〜第4段 | Sigil コンパイラと標準ライブラリ | `7b34fae86e95624e26fb86a4d3c77a0af54a9de6` |
+| 第2段〜第4段 | sigil-db | `9483e36f08c35bfc62b3beeb008a531887506037` |
+| 第3段・第4段 | sigil-herald-queue | `c02dd0db5c52d3f5fe455d975c9c11d824b4de42` |
+| 第4段 | sigil-rune-auth | `1aa36a7b571dd6ef1c211edb9514d6398c7d593d` |
+| 第4段 | sigix | `430b484b4f8d35f313a857974f7d1d63ad06cad3` |
 
 ## テストの実行
 

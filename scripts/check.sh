@@ -4,6 +4,8 @@ set -euo pipefail
 sigil_sha=7b34fae86e95624e26fb86a4d3c77a0af54a9de6
 sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
+rune_auth_sha=1aa36a7b571dd6ef1c211edb9514d6398c7d593d
+sigix_sha=430b484b4f8d35f313a857974f7d1d63ad06cad3
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
@@ -127,3 +129,14 @@ printf 'Stage 2 recorded TCP send test passed.\n'
 
 run_entry stage3_worker_test "Stage 3 Herald retry and DLQ recovery" "$scratch/worker"
 python3 "$repo_root/tests/stage3_redelivery.py" "$scratch/stage3_worker_test" "$scratch"
+
+rune_root="$scratch/rune-auth"
+sigix_root="$scratch/sigix"
+fetch_pinned https://github.com/goodnasubi/sigil-rune-auth.git "$rune_auth_sha" "$rune_root"
+fetch_pinned https://github.com/goodnasubi/sigix.git "$sigix_sha" "$sigix_root"
+cp "$rune_root/sigil/rune_auth.sigil" "$root/"
+"$sigil" check --root "$root" "$root/raven_http_server.sigil" "$root/stage4_token_fixture.sigil"
+"$sigil" build --raw-argv --root "$root" "$root/raven_http_server.sigil" main -o "$scratch/raven-http"
+"$sigil" build --root "$root" "$root/stage4_token_fixture.sigil" main -o "$scratch/rune-token"
+"$sigil" build --root "$sigix_root" "$sigix_root/main.sigil" main -o "$scratch/sigix-server"
+python3 "$repo_root/tests/stage4_http.py" "$scratch/raven-http" "$scratch/sigix-server" "$scratch/rune-token"
