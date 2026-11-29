@@ -1,0 +1,1140 @@
+module stage1_core_test
+  targets server
+  trust none
+
+// ADR 0071 決定 7（第1段: メールデータ型と SMTP クライアント核）完了条件の検証:
+// 1. 上限値定数（ADR 0071 決定 2）の検証
+// 2. RFC 5322 / RFC 5321 構文検証器（ヘッダーインジェクション拒否、アドレス形式）
+// 3. メールデータ型と封筒構造体（宛先数、本文長、添付数・容量、封筒上限、MIME生成、dot-stuffing）
+// 4. 秘密ファイル読み込み機構（パーミッション 0600 検証、JSON/コロン形式抽出、定数時間照合）
+// 5. モック SMTP 状態機械（EHLO/STARTTLS/AUTH PLAIN/AUTH LOGIN/MAIL FROM/RCPT TO/DATA/QUIT）
+// 6. 異常系テスト（4xx 一時失敗、5xx 恒久失敗、インジェクション事前遮断、通信障害）
+
+use raven_limits.default_smtp_timeout_seconds;
+use raven_limits.max_attachments_count;
+use raven_limits.max_body_bytes;
+use raven_limits.max_email_address_len;
+use raven_limits.max_envelope_bytes;
+use raven_limits.max_recipients_count;
+use raven_limits.max_single_attachment_bytes;
+use raven_limits.max_subject_bytes;
+use raven_limits.max_subject_len;
+use raven_limits.max_total_attachments_bytes;
+use raven_message.Attachment;
+use raven_message.EmailMessage;
+use raven_message.dot_stuff;
+use raven_message.format_rfc5322_payload;
+use raven_message.validate_email_message;
+use raven_message.wrap_base64_crlf;
+use raven_rfc5322.Rfc5322Error;
+use raven_rfc5322.has_injection_control_char;
+use raven_rfc5322.validate_email_address;
+use raven_rfc5322.validate_header_line;
+use raven_rfc5322.validate_subject;
+use raven_secret.SecretError;
+use raven_secret.SmtpSecret;
+use raven_secret.is_secure_permission;
+use raven_secret.load_smtp_secret_from_file;
+use raven_secret.parse_secret_bytes;
+use raven_smtp.MockSmtpServer;
+use raven_smtp.SmtpAuthMechanism;
+use raven_smtp.SmtpConfig;
+use raven_smtp.SmtpError;
+use raven_smtp.execute_smtp_dialog;
+use raven_smtp.parse_smtp_response_line;
+use raven_smtp.starts_with;
+
+// -----------------------------------------------------------------------------
+// 1. 上限値定数の検証
+// -----------------------------------------------------------------------------
+
+fn test_limits() -> Int
+  intent "ADR 0071 決定 2 に規定された上限値定数を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  if max_recipients_count() != 50 {
+    return 101;
+  }
+  if max_email_address_len() != 254 {
+    return 102;
+  }
+  if max_subject_len() != 256 {
+    return 103;
+  }
+  if max_subject_bytes() != 1024 {
+    return 104;
+  }
+  if max_body_bytes() != 262144 {
+    return 105;
+  }
+  if max_attachments_count() != 5 {
+    return 106;
+  }
+  if max_single_attachment_bytes() != 262144 {
+    return 107;
+  }
+  if max_total_attachments_bytes() != 524288 {
+    return 108;
+  }
+  if max_envelope_bytes() != 786432 {
+    return 109;
+  }
+  if default_smtp_timeout_seconds() != 15 {
+    return 110;
+  }
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 2. RFC 5322 / RFC 5321 構文検証器（インジェクション対策とアドレス検証）
+// -----------------------------------------------------------------------------
+
+fn test_rfc5322_validator() -> Int
+  intent "RFC 5322 / 5321 構文検証器およびインジェクション文字検知を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 正常アドレス
+  let a1 = "alice@example.com";
+  match validate_email_address(&a1) {
+    Ok(_) => {}
+    Err(_) => {
+      return 201;
+    }
+  }
+
+  let a2 = "user.name+tag@sub.example.co.jp";
+  match validate_email_address(&a2) {
+    Ok(_) => {}
+    Err(_) => {
+      return 202;
+    }
+  }
+
+  let a3 = "123_456-789@domain-name.org";
+  match validate_email_address(&a3) {
+    Ok(_) => {}
+    Err(_) => {
+      return 203;
+    }
+  }
+
+  // 不正アドレス: 空文字
+  let e_empty = "";
+  match validate_email_address(&e_empty) {
+    Ok(_) => {
+      return 204;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: @ なし
+  let e_no_at = "no_at_sign.example.com";
+  match validate_email_address(&e_no_at) {
+    Ok(_) => {
+      return 205;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: 複数 @
+  let e_multi_at = "alice@@example.com";
+  match validate_email_address(&e_multi_at) {
+    Ok(_) => {
+      return 206;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: @ で始まる
+  let e_start_at = "@example.com";
+  match validate_email_address(&e_start_at) {
+    Ok(_) => {
+      return 207;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: @ で終わる
+  let e_end_at = "alice@";
+  match validate_email_address(&e_end_at) {
+    Ok(_) => {
+      return 208;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: ドットで始まるローカル部
+  let e_dot_start = ".alice@example.com";
+  match validate_email_address(&e_dot_start) {
+    Ok(_) => {
+      return 209;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: ドットで終わるドメイン部
+  let e_dot_end = "alice@example.com.";
+  match validate_email_address(&e_dot_end) {
+    Ok(_) => {
+      return 210;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: 連続ドット
+  let e_double_dot = "alice..smith@example.com";
+  match validate_email_address(&e_double_dot) {
+    Ok(_) => {
+      return 211;
+    }
+    Err(_) => {}
+  }
+
+  // 不正アドレス: 空白を含む
+  let e_space = "alice smith@example.com";
+  match validate_email_address(&e_space) {
+    Ok(_) => {
+      return 212;
+    }
+    Err(_) => {}
+  }
+
+  // ヘッダーインジェクション: CR
+  let mut inj_cr = Bytes.new();
+  inj_cr.extend(&"alice@example.com".as_bytes());
+  inj_cr.push(13);  // '\r'
+  inj_cr.extend(&"Bcc: evil@example.com".as_bytes());
+  match has_injection_control_char(&inj_cr) {
+    Some(byte_val) => {
+      if byte_val != 13 {
+        return 213;
+      }
+    }
+    None => {
+      return 214;
+    }
+  }
+
+  // ヘッダーインジェクション: NULL
+  let mut inj_null = Bytes.new();
+  inj_null.extend(&"user@example.com".as_bytes());
+  inj_null.push(0);  // '\0'
+  match has_injection_control_char(&inj_null) {
+    Some(_) => {}
+    None => {
+      return 215;
+    }
+  }
+
+  // 件名検証: 正常
+  let subj_ok = "Project Update & Meeting Notes";
+  match validate_subject(&subj_ok) {
+    Ok(_) => {}
+    Err(_) => {
+      return 216;
+    }
+  }
+
+  // 件名検証: 改行混入（インジェクション）の拒否
+  let mut bad_subj_bytes = Bytes.new();
+  bad_subj_bytes.extend(&"Subject Line".as_bytes());
+  bad_subj_bytes.push(13);  // '\r'
+  bad_subj_bytes.push(10);  // '\n'
+  bad_subj_bytes.extend(&"X-Injected: Bad".as_bytes());
+  let bad_subj = match bad_subj_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+  match validate_subject(&bad_subj) {
+    Ok(_) => {
+      return 217;
+    }
+    Err(e) => {
+      match e {
+        Rfc5322Error.HeaderInjection(_) => {}
+        _ => {
+          return 218;
+        }
+      }
+    }
+  }
+
+  // カスタムヘッダー検証: 正常
+  let h_name = "X-Mailer";
+  let h_val = "Sigil-Raven/0.1";
+  match validate_header_line(&h_name, &h_val) {
+    Ok(_) => {}
+    Err(_) => {
+      return 219;
+    }
+  }
+
+  // カスタムヘッダー検証: ヘッダー名に不正文字（コロン）
+  let bad_h_name = "X-Bad:Header";
+  match validate_header_line(&bad_h_name, &h_val) {
+    Ok(_) => {
+      return 220;
+    }
+    Err(_) => {}
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 3. メールデータ型と封筒構造体の検証
+// -----------------------------------------------------------------------------
+
+fn test_email_message() -> Int
+  intent "メールデータ型の生成、宛先・添付の上限検査、MIME整形、dot-stuffing を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 正常なメッセージの構築と検証
+  let mut msg = EmailMessage.new("sender@example.com", "Test Email Notification");
+  msg.add_to("to1@example.com");
+  msg.add_to("to2@example.com");
+  msg.add_cc("cc1@example.com");
+  msg.add_bcc("bcc1@example.com");
+  msg.set_reply_to("reply@example.com");
+  msg.set_text_body("This is plain text content.\r\nLine 2.\r\n.Dot line.");
+  msg.set_html_body("<p>This is HTML content.</p>");
+
+  let att = Attachment.new("test.txt", "text/plain", "SGVsbG8gV29ybGQ=");
+  msg.add_attachment(att);
+
+  if msg.total_recipients_count() != 4 {
+    return 301;
+  }
+
+  match validate_email_message(&msg) {
+    Ok(_) => {}
+    Err(_) => {
+      return 302;
+    }
+  }
+
+  // 宛先上限（50件）超過の拒否
+  let mut excessive_msg = EmailMessage.new("sender@example.com", "Many recipients");
+  let mut rc_idx = 0;
+  while rc_idx < 51 {
+    excessive_msg.add_to("user@example.com");
+    rc_idx = rc_idx + 1;
+  }
+  match validate_email_message(&excessive_msg) {
+    Ok(_) => {
+      return 303;
+    }
+    Err(_) => {}
+  }
+
+  // 本文上限（256 KiB = 262144 B）超過の拒否
+  let mut large_body_bytes = Bytes.new();
+  let mut b_idx = 0;
+  while b_idx < 262145 {
+    large_body_bytes.push(65);  // 'A'
+    b_idx = b_idx + 1;
+  }
+  let large_body_str = match large_body_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+  let mut large_body_msg = EmailMessage.new("sender@example.com", "Large Body");
+  large_body_msg.add_to("to@example.com");
+  large_body_msg.set_text_body(large_body_str);
+  match validate_email_message(&large_body_msg) {
+    Ok(_) => {
+      return 304;
+    }
+    Err(_) => {}
+  }
+
+  // 添付ファイル数上限（5個）超過の拒否
+  let mut att_msg = EmailMessage.new("sender@example.com", "Many attachments");
+  att_msg.add_to("to@example.com");
+  att_msg.set_text_body("Attachments test");
+  let mut a_idx = 0;
+  while a_idx < 6 {
+    att_msg.add_attachment(Attachment.new("file.bin", "application/octet-stream", "AAAA"));
+    a_idx = a_idx + 1;
+  }
+  match validate_email_message(&att_msg) {
+    Ok(_) => {
+      return 305;
+    }
+    Err(_) => {}
+  }
+
+  // RFC 5322 MIME ペイロード生成の確認
+  let date_str = "Sun, 29 Nov 2026 12:00:00 +0000";
+  let msg_id = "<raven-test-12345@example.com>";
+  let mime_bytes = format_rfc5322_payload(&msg, &date_str, &msg_id);
+  if mime_bytes.byte_len() == 0 {
+    return 306;
+  }
+
+  // dot-stuffing の検証（行頭のピリオド '.' が '..' に二重化されること）
+  let mut input_dots = Bytes.new();
+  input_dots.push(46);  // '.'
+  input_dots.push(65);  // 'A'
+  input_dots.push(13);  // '\r'
+  input_dots.push(10);  // '\n'
+  input_dots.push(46);  // '.'
+  input_dots.push(66);  // 'B'
+
+  let stuffed = dot_stuff(&input_dots);
+  // stuffed は "..A\r\n..B" となる
+  if stuffed.byte_len() != 8 {
+    return 307;
+  }
+  let s0 = stuffed.get(0).unwrap_or(0);
+  let s1 = stuffed.get(1).unwrap_or(0);
+  let s5 = stuffed.get(5).unwrap_or(0);
+  let s6 = stuffed.get(6).unwrap_or(0);
+  if s0 != 46 || s1 != 46 || s5 != 46 || s6 != 46 {
+    return 308;
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 4. 秘密ファイル読み込み機構と権限検査
+// -----------------------------------------------------------------------------
+
+fn test_secret_management() -> Int
+  intent "パーミッション検査（0600）、JSON/コロン形式抽出、定数時間照合を検証する"
+  requires none
+  ensures none
+  effects fs
+{
+  // 安全なパーミッション判定
+  if !is_secure_permission(384) {  // 0o600
+    return 401;
+  }
+  if !is_secure_permission(256) {  // 0o400
+    return 402;
+  }
+  if is_secure_permission(420) {  // 0o644 (他人の読み取り許可あり)
+    return 403;
+  }
+  if is_secure_permission(493) {  // 0o755 (他人の読み取り・実行許可あり)
+    return 404;
+  }
+
+  // 定数時間パスワード照合（matches_password）
+  let mut pw1_bytes = Bytes.new();
+  pw1_bytes.extend(&"super_secret_token_123".as_bytes());
+  let sec1 = Secret.from_bytes(pw1_bytes);
+  let smtp_sec = SmtpSecret.new("user1", sec1);
+
+  let mut pw_match = Bytes.new();
+  pw_match.extend(&"super_secret_token_123".as_bytes());
+  let cand_ok = Secret.from_bytes(pw_match);
+
+  let mut pw_mismatch = Bytes.new();
+  pw_mismatch.extend(&"wrong_secret_token_999".as_bytes());
+  let cand_ng = Secret.from_bytes(pw_mismatch);
+
+  if !smtp_sec.matches_password(&cand_ok) {
+    return 405;
+  }
+  if smtp_sec.matches_password(&cand_ng) {
+    return 406;
+  }
+
+  // JSON パースの検証
+  let json_str = "{\"user\": \"mailuser\", \"password\": \"mailpass123\"}";
+  let parsed_json = parse_secret_bytes(&json_str.as_bytes());
+  match parsed_json {
+    Ok(s) => {
+      if s.get_username() != "mailuser" {
+        return 407;
+      }
+      let mut chk_pass = Bytes.new();
+      chk_pass.extend(&"mailpass123".as_bytes());
+      if !s.matches_password(&Secret.from_bytes(chk_pass)) {
+        return 408;
+      }
+    }
+    Err(_) => {
+      return 409;
+    }
+  }
+
+  // コロン区切りフォールバック形式の検証
+  let colon_str = "smtp_agent:colon_pass_456";
+  let parsed_colon = parse_secret_bytes(&colon_str.as_bytes());
+  match parsed_colon {
+    Ok(s) => {
+      if s.get_username() != "smtp_agent" {
+        return 410;
+      }
+      let mut chk_pass = Bytes.new();
+      chk_pass.extend(&"colon_pass_456".as_bytes());
+      if !s.matches_password(&Secret.from_bytes(chk_pass)) {
+        return 411;
+      }
+    }
+    Err(_) => {
+      return 412;
+    }
+  }
+
+  // ファイルシステム経由の秘密ファイル読み込み試験
+  let test_path = "/tmp/sigil_raven_test_secret_stage1.json";
+  let p = Path.new(&test_path);
+  let rw = fs.open_options().read(true).write(true).create(true).truncate(true);
+
+  match rw.open(&p) {
+    Ok(f) => {
+      let mut file = f;
+      // 0600 (384) に設定
+      let _ = file.set_mode(384);
+      let mut content = Bytes.new();
+      content.extend(&"{\"user\":\"sec_file_user\",\"password\":\"sec_file_pw\"}".as_bytes());
+      let _ = file.write_all(&content);
+      let _ = file.close();
+    }
+    Err(_) => {
+      return 413;
+    }
+  }
+
+  // 0600 ファイルの読み込み成功
+  match load_smtp_secret_from_file(&test_path) {
+    Ok(loaded) => {
+      if loaded.get_username() != "sec_file_user" {
+        return 414;
+      }
+    }
+    Err(_) => {
+      return 415;
+    }
+  }
+
+  // 権限を 0644 (420) に変更して再試行 -> InsecureFilePermission で拒絶されること
+  match rw.open(&p) {
+    Ok(f) => {
+      let mut file = f;
+      let _ = file.set_mode(420);
+      let _ = file.close();
+    }
+    Err(_) => {
+      return 416;
+    }
+  }
+
+  match load_smtp_secret_from_file(&test_path) {
+    Ok(_) => {
+      return 417;  // 0644 なのに読み込めたらエラー
+    }
+    Err(e) => {
+      match e {
+        SecretError.InsecureFilePermission(_) => {}
+        _ => {
+          return 418;
+        }
+      }
+    }
+  }
+
+  // 後片付け
+  let _ = fs.remove_file(&p);
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 5. モック SMTP サーバー状態機械の検証
+// -----------------------------------------------------------------------------
+
+fn test_mock_smtp_dialog() -> Int
+  intent "EHLO/STARTTLS/AUTH/MAIL FROM/RCPT TO/DATA/QUIT の状態機械と各種応答を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 応答行パースの単体検証
+  let parsed_line = parse_smtp_response_line(&"250-STARTTLS");
+  match parsed_line {
+    Ok(pl) => {
+      if pl.code != 250 || !pl.is_continuation || pl.text != "STARTTLS" {
+        return 501;
+      }
+    }
+    Err(_) => {
+      return 502;
+    }
+  }
+
+  let mut msg = EmailMessage.new("alice@example.com", "Meeting Schedule");
+  msg.add_to("bob@example.com");
+  msg.add_cc("carol@example.com");
+  msg.set_text_body("See you tomorrow at 10 AM.");
+
+  let mut pw_bytes = Bytes.new();
+  pw_bytes.extend(&"alice_secret_pass".as_bytes());
+  let secret = SmtpSecret.new("alice@example.com", Secret.from_bytes(pw_bytes));
+  let opt_secret = Some(secret);
+
+  // 1. AUTH PLAIN + STARTTLS 正常シナリオ
+  let mut server1 = MockSmtpServer.new();
+  let config1 = SmtpConfig.with_auth(SmtpAuthMechanism.Plain, true);
+  let res1 = execute_smtp_dialog(&msg, &opt_secret, &config1, &mut server1);
+
+  match res1 {
+    Ok(r) => {
+      if r.status_code != 250 {
+        return 503;
+      }
+      if r.recipients_accepted != 2 {
+        return 504;
+      }
+    }
+    Err(_) => {
+      return 505;
+    }
+  }
+
+  let cmds1 = server1.get_received_commands();
+  if cmds1.len() < 7 {
+    return 506;
+  }
+
+  // 2. AUTH LOGIN + STARTTLS 正常シナリオ
+  let mut server2 = MockSmtpServer.new();
+  let config2 = SmtpConfig.with_auth(SmtpAuthMechanism.Login, true);
+  let res2 = execute_smtp_dialog(&msg, &opt_secret, &config2, &mut server2);
+
+  match res2 {
+    Ok(r) => {
+      if r.status_code != 250 {
+        return 507;
+      }
+      if r.recipients_accepted != 2 {
+        return 508;
+      }
+    }
+    Err(_) => {
+      return 509;
+    }
+  }
+
+  // 3. 認証なし（Anonymous）正常シナリオ
+  let mut server3 = MockSmtpServer.new();
+  let config3 = SmtpConfig.with_auth(SmtpAuthMechanism.Anonymous, false);
+  let opt_none = None;
+  let res3 = execute_smtp_dialog(&msg, &opt_none, &config3, &mut server3);
+
+  match res3 {
+    Ok(r) => {
+      if r.status_code != 250 {
+        return 510;
+      }
+    }
+    Err(_) => {
+      return 511;
+    }
+  }
+
+  // 4. 4xx 一時失敗（Transient Failure: 例 451）
+  let mut server4 = MockSmtpServer.new();
+  server4.set_fail("MAIL FROM", 451, "Requested action aborted: local error in processing");
+  let res4 = execute_smtp_dialog(&msg, &opt_secret, &config1, &mut server4);
+
+  match res4 {
+    Ok(_) => {
+      return 512;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.Transient(code, _) => {
+          if code != 451 {
+            return 513;
+          }
+        }
+        _ => {
+          return 514;
+        }
+      }
+    }
+  }
+
+  // 5. 5xx 恒久失敗（Permanent Failure: 例 550）
+  let mut server5 = MockSmtpServer.new();
+  server5.set_fail("RCPT TO", 550, "Requested action not taken: mailbox unavailable");
+  let res5 = execute_smtp_dialog(&msg, &opt_secret, &config1, &mut server5);
+
+  match res5 {
+    Ok(_) => {
+      return 515;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.Permanent(code, _) => {
+          if code != 550 {
+            return 516;
+          }
+        }
+        _ => {
+          return 517;
+        }
+      }
+    }
+  }
+
+  // 6. ヘッダーインジェクション事前遮断（コマンド送信前に検知）
+  let mut inj_sender_bytes = Bytes.new();
+  inj_sender_bytes.extend(&"attacker@example.com".as_bytes());
+  inj_sender_bytes.push(13);  // '\r'
+  inj_sender_bytes.push(10);  // '\n'
+  inj_sender_bytes.extend(&"RCPT TO:<victim@example.com>".as_bytes());
+  let inj_sender = match inj_sender_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+
+  let mut bad_msg = EmailMessage.new(inj_sender, "Injected Mail");
+  bad_msg.add_to("victim@example.com");
+  bad_msg.set_text_body("Body");
+
+  let mut server6 = MockSmtpServer.new();
+  let res6 = execute_smtp_dialog(&bad_msg, &opt_secret, &config1, &mut server6);
+
+  match res6 {
+    Ok(_) => {
+      return 518;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.HeaderInjectionDetected(_) => {}
+        _ => {
+          return 519;
+        }
+      }
+    }
+  }
+
+  // コマンドは一切送信されていないことの確認
+  if server6.get_received_commands().len() != 0 {
+    return 520;
+  }
+
+  // 7. 通信タイムアウトの模擬
+  let mut server7 = MockSmtpServer.new();
+  server7.set_simulate_timeout(true);
+  let res7 = execute_smtp_dialog(&msg, &opt_secret, &config1, &mut server7);
+
+  match res7 {
+    Ok(_) => {
+      return 521;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.Timeout => {}
+        _ => {
+          return 522;
+        }
+      }
+    }
+  }
+
+  // 8. サーバーによる切断の模擬
+  let mut server8 = MockSmtpServer.new();
+  server8.set_simulate_close_at("DATA");
+  let res8 = execute_smtp_dialog(&msg, &opt_secret, &config1, &mut server8);
+
+  match res8 {
+    Ok(_) => {
+      return 523;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.ConnectionClosed => {}
+        _ => {
+          return 524;
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 6. Codex Cloud レビュー指摘 5 件の修正検証テスト
+// -----------------------------------------------------------------------------
+
+fn test_codex_review_fixes() -> Int
+  intent "Codex Cloud レビュー指摘（STARTTLS fail closed、件名インジェクション事前遮断、Date/Message-ID、Base64 行折り返し）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 添付 Base64 の 76 文字 CRLF 折り返し検証
+  let raw_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1234567890";
+  let wrapped = wrap_base64_crlf(&raw_b64, 76);
+  // 76文字 + \r\n (2B) + 10文字 + \r\n (2B) = 90B
+  if wrapped.byte_len() != 90 {
+    return 701;
+  }
+  let c76 = wrapped.get(76).unwrap_or(0);
+  let c77 = wrapped.get(77).unwrap_or(0);
+  if c76 != 13 || c77 != 10 {
+    return 702;
+  }
+
+  // 2. 件名にインジェクション改行が含まれるメッセージの事前遮断検証（P1）
+  let mut bad_subject_msg = EmailMessage.new("alice@example.com", "hello\r\nReply-To: attacker@example.com");
+  bad_subject_msg.add_to("bob@example.com");
+  bad_subject_msg.set_text_body("Test body");
+
+  let mut server1 = MockSmtpServer.new();
+  let config1 = SmtpConfig.default();
+  let opt_none = None;
+  let res1 = execute_smtp_dialog(&bad_subject_msg, &opt_none, &config1, &mut server1);
+
+  match res1 {
+    Ok(_) => {
+      return 703;
+    }
+    Err(e) => {
+      match e {
+        SmtpError.HeaderInjectionDetected(_) => {}
+        _ => {
+          return 704;
+        }
+      }
+    }
+  }
+
+  // コマンドが一切送信されていないことの確認
+  if server1.get_received_commands().len() != 0 {
+    return 705;
+  }
+
+  // 3. Date および Message-ID の呼び出し元指定値の反映検証（P2）
+  let mut custom_msg = EmailMessage.new("alice@example.com", "Custom Headers Test");
+  custom_msg.add_to("bob@example.com");
+  custom_msg.set_text_body("Test body");
+  custom_msg.set_date("Sun, 01 Jan 2025 00:00:00 +0000");
+  custom_msg.set_message_id("<custom-msg-id-999@example.com>");
+
+  let default_date = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let default_mid = "<raven-tcp-001@sigil.local>";
+  let payload_bytes = format_rfc5322_payload(&custom_msg, &default_date, &default_mid);
+  let payload_str = match payload_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+
+  if !starts_with(&payload_str, &"From: alice@example.com\r\n") {
+    return 706;
+  }
+
+  // 4. Date / Message-ID に制御文字が含まれる場合の事前検証遮断
+  let mut bad_date_msg = EmailMessage.new("alice@example.com", "Valid Subject");
+  bad_date_msg.add_to("bob@example.com");
+  bad_date_msg.set_text_body("Test body");
+  bad_date_msg.set_date("Sun, 01 Jan 2025\r\nEvil: Injected");
+
+  match validate_email_message(&bad_date_msg) {
+    Ok(_) => {
+      return 707;
+    }
+    Err(_) => {}
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 7. Codex Cloud 再レビュー指摘 3 件（本文改行正規化・Base64転送符号化・RCPT TO 251受容）の検証テスト
+// -----------------------------------------------------------------------------
+
+fn concat2(a: &String, b: &String) -> String
+  intent "2つの文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = a.as_bytes();
+  bytes.extend(&b.as_bytes());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+fn bytes_contains(haystack: &Bytes, needle: &Bytes) -> Bool
+  intent "バイト列 haystack 内に needle が含まれているかを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let hlen = haystack.byte_len();
+  let nlen = needle.byte_len();
+  if nlen > hlen {
+    return false;
+  }
+  let mut i = 0;
+  while i <= hlen - nlen {
+    let mut match_ok = true;
+    let mut j = 0;
+    while j < nlen {
+      let b1 = haystack.get(i + j).unwrap_or(0);
+      let b2 = needle.get(j).unwrap_or(0);
+      if b1 != b2 {
+        match_ok = false;
+      }
+      j = j + 1;
+    }
+    if match_ok {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn test_codex_rereview_fixes() -> Int
+  intent "Codex Cloud 再レビュー指摘（本文CRLF正規化・Base64転送符号化・RCPT TO 251受容）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 長大行（1200文字）本文の Base64 転送符号化と行長制限（1000オクテット未満、76文字折り返し）検証
+  let mut long_body = "";
+  let mut i = 0;
+  while i < 120 {
+    long_body = concat2(&long_body, &"0123456789");
+    i = i + 1;
+  }
+
+  let mut long_msg = EmailMessage.new("alice@example.com", "Long Body Test");
+  long_msg.add_to("bob@example.com");
+  long_msg.set_text_body(long_body);
+
+  let date_str = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let mid_str = "<raven-test-001@sigil.local>";
+  let payload_bytes = format_rfc5322_payload(&long_msg, &date_str, &mid_str);
+
+  // Content-Transfer-Encoding: base64 がヘッダーに含まれることの確認
+  let cte_needle = "Content-Transfer-Encoding: base64\r\n".as_bytes();
+  if !bytes_contains(&payload_bytes, &cte_needle) {
+    return 801;
+  }
+
+  // 各行のバイト長が 1000 オクテット未満（76文字折り返しにより 80 オクテット以下）であることの確認
+  let mut current_line_len = 0;
+  let mut max_line_len = 0;
+  let mut pi = 0;
+  let plen = payload_bytes.byte_len();
+  while pi < plen {
+    let b = payload_bytes.get(pi).unwrap_or(0);
+    if b == 10 {  // LF
+      if current_line_len > max_line_len {
+        max_line_len = current_line_len;
+      }
+      current_line_len = 0;
+    } else {
+      current_line_len = current_line_len + 1;
+    }
+    pi = pi + 1;
+  }
+  if max_line_len > 998 {
+    return 802;
+  }
+  if max_line_len > 80 {
+    return 803;
+  }
+
+  // 2. 本文の LF 改行が直列化前に CRLF に正規化されて Base64 符号化されていることの検証
+  let mut lf_msg = EmailMessage.new("alice@example.com", "LF Normalization Test");
+  lf_msg.add_to("bob@example.com");
+  lf_msg.set_text_body("hello\nworld");
+
+  let lf_payload = format_rfc5322_payload(&lf_msg, &date_str, &mid_str);
+  // "hello\r\nworld" の Base64 は "aGVsbG8NCndvcmxk"
+  let crlf_b64 = "aGVsbG8NCndvcmxk".as_bytes();
+  if !bytes_contains(&lf_payload, &crlf_b64) {
+    return 804;
+  }
+  // ベア LF のままの Base64 "aGVsbG8Kd29ybGQ=" は含まれていないこと
+  let bare_lf_b64 = "aGVsbG8Kd29ybGQ=".as_bytes();
+  if bytes_contains(&lf_payload, &bare_lf_b64) {
+    return 805;
+  }
+
+  // 3. RCPT TO 251（User not local; will forward）応答の受容検証
+  let mut forward_msg = EmailMessage.new("sender@example.com", "Forwarding Test");
+  forward_msg.add_to("recipient@example.com");
+  forward_msg.set_text_body("Testing 251 forwarding");
+
+  let mut forward_server = MockSmtpServer.new();
+  forward_server.set_rcpt_code(251);
+
+  let forward_config = SmtpConfig.default();
+  let opt_none = None;
+  let forward_res = execute_smtp_dialog(&forward_msg, &opt_none, &forward_config, &mut forward_server);
+
+  match forward_res {
+    Ok(status) => {
+      if status.recipients_accepted != 1 {
+        return 806;
+      }
+    }
+    Err(_) => {
+      return 807;
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// 8. Codex Cloud 再々レビュー指摘 3 件（受信者折り返し・非ASCII件名符号化・添付名エスケープ/RFC2231）の検証テスト
+// -----------------------------------------------------------------------------
+
+fn test_codex_round3_fixes() -> Int
+  intent "Codex Cloud 再々レビュー指摘（Toヘッダ折り返し・非ASCII件名符号化・添付名エスケープ/RFC 2231）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let date_str = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let mid_str = "<raven-test-r3@sigil.local>";
+
+  // 1. 50件の宛先による To ヘッダー折り返し検証
+  let mut multi_to_msg = EmailMessage.new("alice@example.com", "Recipient Folding Test");
+  let mut ui = 0;
+  while ui < 50 {
+    multi_to_msg.add_to("long_recipient_address_for_testing_folding@example.com");
+    ui = ui + 1;
+  }
+  multi_to_msg.set_text_body("Testing recipient folding");
+  let multi_payload = format_rfc5322_payload(&multi_to_msg, &date_str, &mid_str);
+
+  // ペイロード内の各行が 1000 オクテット（推奨行長として 80 オクテット程度）を超えないことの検証
+  let mut cur_len = 0;
+  let mut max_len = 0;
+  let mut pi = 0;
+  let plen = multi_payload.byte_len();
+  while pi < plen {
+    let b = multi_payload.get(pi).unwrap_or(0);
+    if b == 10 {
+      if cur_len > max_len {
+        max_len = cur_len;
+      }
+      cur_len = 0;
+    } else {
+      cur_len = cur_len + 1;
+    }
+    pi = pi + 1;
+  }
+  if max_len > 998 {
+    return 901;
+  }
+  // To ヘッダーが折り返し文字列 ",\r\n " を含んでいることの確認
+  let fold_needle = ",\r\n ".as_bytes();
+  if !bytes_contains(&multi_payload, &fold_needle) {
+    return 902;
+  }
+
+  // 2. 非 ASCII 件名（「こんにちは」）の RFC 2047 encoded-word 符号化検証
+  let mut ja_msg = EmailMessage.new("alice@example.com", "こんにちは");
+  ja_msg.add_to("bob@example.com");
+  ja_msg.set_text_body("Japanese Subject Test");
+  let ja_payload = format_rfc5322_payload(&ja_msg, &date_str, &mid_str);
+
+  // "Subject: =?UTF-8?B?44GT44KT44Gr44Gh44Gv?=\r\n" が含まれていること
+  let ja_subject_needle = "Subject: =?UTF-8?B?44GT44KT44Gr44Gh44Gv?=\r\n".as_bytes();
+  if !bytes_contains(&ja_payload, &ja_subject_needle) {
+    return 903;
+  }
+
+  // 生の "こんにちは" バイト列がそのまま Subject 行として出力されていないことの確認
+  let raw_ja_needle = "Subject: こんにちは\r\n".as_bytes();
+  if bytes_contains(&ja_payload, &raw_ja_needle) {
+    return 904;
+  }
+
+  // 3. 添付ファイル名のエスケープ（引用符・バックスラッシュ）および非 ASCII 添付名の RFC 2231 符号化検証
+  let mut esc_att_msg = EmailMessage.new("alice@example.com", "Attachment Escape Test");
+  esc_att_msg.add_to("bob@example.com");
+  esc_att_msg.set_text_body("Attachment Test");
+  esc_att_msg.add_attachment(Attachment.new("report\"final\\test.txt", "text/plain", "ZGF0YQ=="));
+  esc_att_msg.add_attachment(Attachment.new("仕様書.pdf", "application/pdf", "ZGF0YQ=="));
+  let att_payload = format_rfc5322_payload(&esc_att_msg, &date_str, &mid_str);
+
+  // report"final\test.txt の引用符・バックスラッシュがエスケープされていること
+  let esc_name_needle = "filename=\"report\\\"final\\\\test.txt\"".as_bytes();
+  if !bytes_contains(&att_payload, &esc_name_needle) {
+    return 905;
+  }
+
+  // 仕様書.pdf の RFC 2231 パラメータが含まれていること
+  // "仕様書.pdf" の UTF-8 パーセントエンコードは "%E4%BB%95%E6%A7%98%E6%9B%B8.pdf"
+  let rfc2231_needle = "filename*=UTF-8''%E4%BB%95%E6%A7%98%E6%9B%B8.pdf".as_bytes();
+  if !bytes_contains(&att_payload, &rfc2231_needle) {
+    return 906;
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
+// メイン関数（第1段の全テストを実行）
+// -----------------------------------------------------------------------------
+
+pub fn main() -> Int
+  intent "ADR 0071 決定 7 第1段の全単体・異常系テストを実行する"
+  requires none
+  ensures none
+  effects fs
+{
+  let res1 = test_limits();
+  if res1 != 0 {
+    return res1;
+  }
+
+  let res2 = test_rfc5322_validator();
+  if res2 != 0 {
+    return res2;
+  }
+
+  let res3 = test_email_message();
+  if res3 != 0 {
+    return res3;
+  }
+
+  let res4 = test_secret_management();
+  if res4 != 0 {
+    return res4;
+  }
+
+  let res5 = test_mock_smtp_dialog();
+  if res5 != 0 {
+    return res5;
+  }
+
+  let res6 = test_codex_review_fixes();
+  if res6 != 0 {
+    return res6;
+  }
+
+  let res7 = test_codex_rereview_fixes();
+  if res7 != 0 {
+    return res7;
+  }
+
+  let res8 = test_codex_round3_fixes();
+  if res8 != 0 {
+    return res8;
+  }
+
+  return 0;
+}

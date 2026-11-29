@@ -1,0 +1,145 @@
+module stage1_tcp_test
+  targets server
+  trust none
+
+// ADR 0071 決定 7 段1: 実 TCP ソケット経由での SMTP クライアント対話試験
+// ループバック（127.0.0.1）上のモックサーバーに対して接続・対話・切断を実行する。
+
+use raven_message.EmailMessage;
+use raven_secret.SmtpSecret;
+use raven_smtp.SmtpAuthMechanism;
+use raven_smtp.SmtpConfig;
+use raven_smtp.connect_smtp_tcp;
+use raven_smtp.execute_smtp_tcp_dialog;
+
+fn read_mock_port() -> Result<Int, Int>
+  intent "ポート番号ファイルからモックサーバーの待受ポートを読み取る"
+  requires none
+  ensures none
+  effects fs
+{
+  let port_file = "/tmp/sigil_raven_mock_port.txt";
+  let p = Path.new(&port_file);
+  let ro = fs.open_options().read(true);
+
+  match ro.open(&p) {
+    Ok(f) => {
+      let mut file = f;
+      let blen_res = file.byte_len();
+      match blen_res {
+        Ok(len) => {
+          let mut buf = Bytes.new();
+          let mut i = 0;
+          while i < len {
+            buf.push(0);
+            i = i + 1;
+          }
+          let _ = file.read_exact_at(&mut buf, 0);
+          let _ = file.close();
+
+          let s = match buf.to_string_utf8() {
+            Ok(str_val) => str_val,
+            Err(_) => "",
+          };
+
+          let trimmed = s.trim();
+          return match trimmed.parse_int() {
+            Ok(num) => Ok(num),
+            Err(_) => Err(603),
+          };
+        }
+        Err(_) => {
+          let _ = file.close();
+          return Err(601);
+        }
+      }
+    }
+    Err(_) => {
+      return Err(604);
+    }
+  }
+}
+
+pub fn main() -> Int
+  intent "ループバック SMTP サーバーに対する実 TCP 配信対話を検証する"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  let mut port = 0;
+  match read_mock_port() {
+    Ok(p) => {
+      port = p;
+    }
+    Err(code) => {
+      return code;
+    }
+  }
+
+  let host = "127.0.0.1";
+  match connect_smtp_tcp(&host, port) {
+    Ok(c) => {
+      let mut client = c;
+      let mut bad_msg = EmailMessage.new("alice@example.com", "hello\r\nReply-To: attacker@example.com");
+      bad_msg.add_to("bob@example.com");
+      bad_msg.set_text_body("Live SMTP test over loopback TCP socket.");
+
+      let mut pw_bytes = Bytes.new();
+      pw_bytes.extend(&"alice_pw".as_bytes());
+      let secret = SmtpSecret.new("alice@example.com", Secret.from_bytes(pw_bytes));
+      let opt_secret = Some(secret);
+
+      let config = SmtpConfig.with_auth(SmtpAuthMechanism.Plain, false);
+
+      // 不正な件名を含むメッセージが、TCP ソケットに何も送信することなく事前遮断されることを検証
+      let bad_res = execute_smtp_tcp_dialog(&mut client, &bad_msg, &opt_secret, &config);
+      match bad_res {
+        Ok(_) => {
+          return 607;
+        }
+        Err(e) => {
+          match e {
+            SmtpError.HeaderInjectionDetected(_) => {}
+            _ => {
+              return 608;
+            }
+          }
+        }
+      }
+
+      // 正常メッセージの構築（呼び出し元からの一意 Date / Message-ID 指定）
+      let mut msg = EmailMessage.new("alice@example.com", "TCP Live SMTP Test");
+      msg.add_to("bob@example.com");
+      msg.set_text_body("Live SMTP test over loopback TCP socket.");
+      msg.set_date("Sun, 29 Nov 2026 17:00:00 +0900");
+      msg.set_message_id("<raven-tcp-live-001@sigil.local>");
+
+      let res = execute_smtp_tcp_dialog(&mut client, &msg, &opt_secret, &config);
+
+      match res {
+        Ok(r) => {
+          if r.status_code != 250 {
+            return 606;
+          }
+        }
+        Err(e) => {
+          return match e {
+            SmtpError.Transient(err_code, _) => 610 + err_code % 100,
+            SmtpError.Permanent(err_code, _) => 620 + err_code % 100,
+            SmtpError.ProtocolViolation(_) => 630,
+            SmtpError.AuthenticationFailed(_) => 640,
+            SmtpError.HeaderInjectionDetected(_) => 650,
+            SmtpError.Timeout => 660,
+            SmtpError.ConnectionClosed => 670,
+            SmtpError.Io(_) => 680,
+          };
+        }
+      }
+    }
+    Err(_) => {
+      return 605;
+    }
+  }
+
+  return 0;
+}

@@ -1,0 +1,315 @@
+module raven_rfc5322
+  targets server
+  trust none
+
+use raven_limits.max_email_address_len;
+use raven_limits.max_subject_bytes;
+use raven_limits.max_subject_len;
+
+// RFC 5322 / RFC 5321 メールアドレス構文検証とヘッダーインジェクション防止
+
+pub enum Rfc5322Error {
+  EmptyAddress,
+  AddressTooLong(Int),
+  HeaderInjection(String),
+  MissingAtSign,
+  MultipleAtSigns,
+  EmptyLocalPart,
+  LocalPartTooLong(Int),
+  InvalidLocalPartChar(Int),
+  LocalPartDotViolation,
+  EmptyDomain,
+  DomainTooLong(Int),
+  DomainDotViolation,
+  InvalidDomainLabel,
+  SubjectTooLong(Int),
+  SubjectControlChar(Int),
+}
+
+pub fn has_injection_control_char(bytes: &Bytes) -> Option<Int>
+  intent "CR, LF, NULL および不正な制御文字（0..31, 127）を検出する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  let len = bytes.byte_len();
+  while i < len {
+    match bytes.get(i) {
+      Some(b) => {
+        // 13: CR, 10: LF, 0: NULL
+        if b == 13 || b == 10 || b == 0 {
+          return Some(b);
+        }
+        if b < 32 || b == 127 {
+          return Some(b);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn is_atext(b: Int) -> Bool
+  intent "RFC 5322 の atext（ASCII printable 特殊文字）に該当するか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+    return true;
+  }
+  // ! # $ % & ' * + - / = ? ^ _ ` { | } ~
+  return b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 47 || b == 61 || b == 63 || b == 94 || b == 95 || b == 96 || b == 123 || b == 124 || b == 125 || b == 126;
+}
+
+fn is_domain_label_char(b: Int) -> Bool
+  intent "RFC 5321/5322 のドメインラベル文字（英数字およびハイフン）か判定する"
+  requires none
+  ensures none
+  effects none
+{
+  if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) {
+    return true;
+  }
+  return b == 45;  // '-'
+}
+
+pub fn validate_email_address(addr: &String) -> Result<Bool, Rfc5322Error>
+  intent "RFC 5322 / RFC 5321 に準拠してメールアドレス構文を厳格に検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = addr.as_bytes();
+  let len = bytes.byte_len();
+
+  if len == 0 {
+    return Err(Rfc5322Error.EmptyAddress);
+  }
+
+  if len > max_email_address_len() {
+    return Err(Rfc5322Error.AddressTooLong(len));
+  }
+
+  // 1. CR/LF/NULL 等によるヘッダーインジェクション検証
+  match has_injection_control_char(&bytes) {
+    Some(ch) => {
+      if ch == 13 {
+        return Err(Rfc5322Error.HeaderInjection("CR (carriage return) in address"));
+      }
+      if ch == 10 {
+        return Err(Rfc5322Error.HeaderInjection("LF (line feed) in address"));
+      }
+      if ch == 0 {
+        return Err(Rfc5322Error.HeaderInjection("NULL byte in address"));
+      }
+      return Err(Rfc5322Error.HeaderInjection("control character in address"));
+    }
+    None => {}
+  }
+
+  // 2. '@' の位置を探索（単一の @ のみ許可）
+  let mut at_pos = -1;
+  let mut at_count = 0;
+  let mut i = 0;
+  while i < len {
+    match bytes.get(i) {
+      Some(b) => {
+        if b == 64 {  // '@'
+          at_pos = i;
+          at_count = at_count + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  if at_count == 0 {
+    return Err(Rfc5322Error.MissingAtSign);
+  }
+  if at_count > 1 {
+    return Err(Rfc5322Error.MultipleAtSigns);
+  }
+
+  let local_len = at_pos;
+  let domain_len = len - at_pos - 1;
+
+  // 3. local-part の検証
+  if local_len == 0 {
+    return Err(Rfc5322Error.EmptyLocalPart);
+  }
+  if local_len > 64 {
+    return Err(Rfc5322Error.LocalPartTooLong(local_len));
+  }
+
+  // 先頭または末尾の '.' は不可
+  let first_local = bytes.get(0).unwrap_or(0);
+  let last_local = bytes.get(at_pos - 1).unwrap_or(0);
+  if first_local == 46 || last_local == 46 {  // '.'
+    return Err(Rfc5322Error.LocalPartDotViolation);
+  }
+
+  let mut prev_was_dot = false;
+  let mut li = 0;
+  while li < local_len {
+    let b = bytes.get(li).unwrap_or(0);
+    if b == 46 {  // '.'
+      if prev_was_dot {
+        return Err(Rfc5322Error.LocalPartDotViolation);
+      }
+      prev_was_dot = true;
+    } else {
+      prev_was_dot = false;
+      if !is_atext(b) {
+        return Err(Rfc5322Error.InvalidLocalPartChar(b));
+      }
+    }
+    li = li + 1;
+  }
+
+  // 4. domain の検証
+  if domain_len == 0 {
+    return Err(Rfc5322Error.EmptyDomain);
+  }
+  if domain_len > 253 {
+    return Err(Rfc5322Error.DomainTooLong(domain_len));
+  }
+
+  let first_domain = bytes.get(at_pos + 1).unwrap_or(0);
+  let last_domain = bytes.get(len - 1).unwrap_or(0);
+  if first_domain == 46 || last_domain == 46 {  // '.'
+    return Err(Rfc5322Error.DomainDotViolation);
+  }
+
+  let mut label_len = 0;
+  let mut label_start = at_pos + 1;
+  let mut di = at_pos + 1;
+  let mut has_dot = false;
+
+  while di <= len {
+    let b = match di < len {
+      true => bytes.get(di).unwrap_or(0),
+      false => 46,
+    };  // 番兵として末尾に '.'
+    if b == 46 {
+      has_dot = true;
+      if label_len == 0 || label_len > 63 {
+        return Err(Rfc5322Error.InvalidDomainLabel);
+      }
+      // ラベルの先頭または末尾はハイフン不可
+      let first_l = bytes.get(label_start).unwrap_or(0);
+      let last_l = bytes.get(di - 1).unwrap_or(0);
+      if first_l == 45 || last_l == 45 {  // '-'
+        return Err(Rfc5322Error.InvalidDomainLabel);
+      }
+      label_len = 0;
+      label_start = di + 1;
+    } else {
+      if !is_domain_label_char(b) {
+        return Err(Rfc5322Error.InvalidDomainLabel);
+      }
+      label_len = label_len + 1;
+    }
+    di = di + 1;
+  }
+
+  if !has_dot {
+    return Err(Rfc5322Error.DomainDotViolation);
+  }
+
+  return Ok(true);
+}
+
+pub fn validate_subject(subj: &String) -> Result<Bool, Rfc5322Error>
+  intent "件名（Subject）の文字数・バイト数上限および改行文字混入を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = subj.as_bytes();
+  let blen = bytes.byte_len();
+
+  if blen > max_subject_bytes() {
+    return Err(Rfc5322Error.SubjectTooLong(blen));
+  }
+
+  // 1文字以上の制御文字または CR/LF/NULL を拒否
+  let mut i = 0;
+  while i < blen {
+    match bytes.get(i) {
+      Some(b) => {
+        if b == 13 || b == 10 || b == 0 {
+          return Err(Rfc5322Error.HeaderInjection("CR/LF/NULL in subject"));
+        }
+        if b < 32 && b != 9 {  // タブ(9)以外は制御文字拒否
+          return Err(Rfc5322Error.SubjectControlChar(b));
+        }
+        if b == 127 {
+          return Err(Rfc5322Error.SubjectControlChar(b));
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+
+  // UTF-8 文字数の概算検証（バイト数 <= 1024、文字数 <= 256）
+  // 簡易的に先頭バイト（b & 0xC0 != 0x80）で文字数をカウント
+  let mut char_count = 0;
+  let mut ci = 0;
+  while ci < blen {
+    let b = bytes.get(ci).unwrap_or(0);
+    if (b & 192) != 128 {
+      char_count = char_count + 1;
+    }
+    ci = ci + 1;
+  }
+
+  if char_count > max_subject_len() {
+    return Err(Rfc5322Error.SubjectTooLong(char_count));
+  }
+
+  return Ok(true);
+}
+
+pub fn validate_header_line(name: &String, val: &String) -> Result<Bool, Rfc5322Error>
+  intent "ヘッダーのキーと値に CR/LF 等のインジェクション文字が含まれていないか検証する"
+  requires none
+  ensures none
+  effects none
+{
+  let nbytes = name.as_bytes();
+  let nlen = nbytes.byte_len();
+  if nlen == 0 {
+    return Err(Rfc5322Error.HeaderInjection("empty header name"));
+  }
+
+  let mut ni = 0;
+  while ni < nlen {
+    let nb = nbytes.get(ni).unwrap_or(0);
+    // RFC 5322: 33..126 excluding colon (58)
+    if nb <= 32 || nb >= 127 || nb == 58 {
+      return Err(Rfc5322Error.HeaderInjection("invalid character in header name"));
+    }
+    ni = ni + 1;
+  }
+
+  match has_injection_control_char(&nbytes) {
+    Some(_) => {
+      return Err(Rfc5322Error.HeaderInjection("control character in header name"));
+    }
+    None => {}
+  }
+  let vbytes = val.as_bytes();
+  match has_injection_control_char(&vbytes) {
+    Some(_) => {
+      return Err(Rfc5322Error.HeaderInjection("control character in header value"));
+    }
+    None => {}
+  }
+  return Ok(true);
+}

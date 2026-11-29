@@ -1,0 +1,4 @@
+# Sigil manifest for sigil-raven-mail
+[package]
+name = "sigil-raven-mail"
+version = "0.1.0"

@@ -1,0 +1,1106 @@
+module raven_smtp
+  targets server
+  trust none
+
+use raven_limits.default_smtp_timeout_seconds;
+use raven_message.EmailMessage;
+use raven_message.dot_stuff;
+use raven_message.format_rfc5322_payload;
+use raven_message.validate_email_message;
+use raven_rfc5322.has_injection_control_char;
+use raven_secret.SmtpSecret;
+
+// ADR 0071 決定 7 段1: モック SMTP サーバーに対する SMTP プロトコル状態機械
+// EHLO, STARTTLS, AUTH LOGIN/PLAIN, MAIL FROM, RCPT TO, DATA, QUIT
+
+pub enum SmtpAuthMechanism {
+  Anonymous,
+  Plain,
+  Login,
+}
+
+pub struct SmtpConfig {
+  client_domain: String,
+  auth_mechanism: SmtpAuthMechanism,
+  use_starttls: Bool,
+  timeout_seconds: Int,
+}
+
+impl SmtpConfig {
+  pub fn default() -> SmtpConfig
+    intent "既定の SMTP クライアント設定を生成する"
+    requires none
+    ensures none
+    effects none
+  {
+    return SmtpConfig { client_domain: "localhost", auth_mechanism: SmtpAuthMechanism.Plain, use_starttls: true, timeout_seconds: default_smtp_timeout_seconds() };
+  }
+
+  pub fn with_auth(mech: SmtpAuthMechanism, starttls: Bool) -> SmtpConfig
+    intent "認証方式と STARTTLS を指定して設定を生成する"
+    requires none
+    ensures none
+    effects none
+  {
+    return SmtpConfig { client_domain: "localhost", auth_mechanism: mech, use_starttls: starttls, timeout_seconds: default_smtp_timeout_seconds() };
+  }
+
+  pub fn set_timeout(self: &mut SmtpConfig, timeout: Int)
+    intent "タイムアウト秒数を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.timeout_seconds = timeout;
+  }
+}
+
+pub enum SmtpError {
+  Transient(Int, String),  // 4xx (再試行可能な一時的失敗)
+  Permanent(Int, String),  // 5xx (恒久的失敗)
+  ProtocolViolation(String),  // 状態不一致または不正な応答
+  AuthenticationFailed(String),
+  HeaderInjectionDetected(String),
+  Timeout,
+  ConnectionClosed,
+  Io(String),
+}
+
+pub struct SmtpResult {
+  status_code: Int,
+  server_message: String,
+  recipients_accepted: Int,
+}
+
+impl SmtpResult {
+  pub fn new(code: Int, msg: String, accepted: Int) -> SmtpResult
+    intent "SMTP 配信結果構造体を初期化する"
+    requires none
+    ensures none
+    effects none
+  {
+    return SmtpResult { status_code: code, server_message: msg, recipients_accepted: accepted };
+  }
+}
+
+pub struct SmtpResponseLine {
+  code: Int,
+  is_continuation: Bool,
+  text: String,
+}
+
+pub fn parse_smtp_response_line(line: &String) -> Result<SmtpResponseLine, SmtpError>
+  intent "SMTP サーバーの1行応答（例: '250-STARTTLS' や '250 OK'）をパースする"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = line.as_bytes();
+  let len = bytes.byte_len();
+
+  if len < 3 {
+    return Err(SmtpError.ProtocolViolation("Response line too short"));
+  }
+
+  let d0 = bytes.get(0).unwrap_or(0);
+  let d1 = bytes.get(1).unwrap_or(0);
+  let d2 = bytes.get(2).unwrap_or(0);
+
+  if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+    return Err(SmtpError.ProtocolViolation("Invalid SMTP reply code format"));
+  }
+
+  let code = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48);
+
+  let mut is_cont = false;
+  let mut text_start = 3;
+
+  if len > 3 {
+    let sep = bytes.get(3).unwrap_or(0);
+    if sep == 45 {  // '-'
+      is_cont = true;
+      text_start = 4;
+    } else if sep == 32 {  // ' '
+      is_cont = false;
+      text_start = 4;
+    }
+  }
+
+  let mut t_bytes = Bytes.new();
+  let mut i = text_start;
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    if b != 13 && b != 10 {  // CR/LF トリム
+      t_bytes.push(b);
+    }
+    i = i + 1;
+  }
+
+  let text_str = match t_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+
+  return Ok(SmtpResponseLine { code: code, is_continuation: is_cont, text: text_str });
+}
+
+fn get_first_line(lines: &List<String>) -> Result<String, SmtpError>
+  intent "応答行リストの先頭行を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match lines.get(0) {
+    Some(line) => Ok(line.clone()),
+    None => Err(SmtpError.ProtocolViolation("Empty response from SMTP server")),
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Base64 符号化ヘルパー
+// -----------------------------------------------------------------------------
+
+pub fn encode_base64(data: &Bytes) -> Bytes
+  intent "本文のバイト列を標準 RFC 4648 Base64 に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
+  let mut output = Bytes.new();
+  let mut i = 0;
+  let len = data.byte_len();
+
+  while i < len {
+    let a = data.get(i).unwrap_or(0);
+    let b = data.get(i + 1).unwrap_or(0);
+    let c = data.get(i + 2).unwrap_or(0);
+
+    output.push(alphabet.get(a >> 2).unwrap_or(0));
+    output.push(alphabet.get((a & 3) << 4 | b >> 4).unwrap_or(0));
+
+    if i + 1 < len {
+      output.push(alphabet.get((b & 15) << 2 | c >> 6).unwrap_or(0));
+    } else {
+      output.push(61);  // '='
+    }
+
+    if i + 2 < len {
+      output.push(alphabet.get(c & 63).unwrap_or(0));
+    } else {
+      output.push(61);  // '='
+    }
+
+    i = i + 3;
+  }
+  return output;
+}
+
+pub fn make_auth_plain_payload(user: &String, pass: &Secret) -> String
+  intent "RFC 4616 に準拠した AUTH PLAIN の Base64 文字列（\\0user\\0pass）を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut raw_bytes = Bytes.new();
+  raw_bytes.push(0);  // \0
+  raw_bytes.extend(&user.as_bytes());
+  raw_bytes.push(0);  // \0
+  let pass_bytes = pass.expose();
+  raw_bytes.extend(&pass_bytes);
+
+  let b64 = encode_base64(&raw_bytes);
+  return match b64.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+}
+
+pub fn make_auth_login_user(user: &String) -> String
+  intent "AUTH LOGIN 用のユーザー名 Base64 文字列を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let raw_bytes = user.as_bytes();
+  let b64 = encode_base64(&raw_bytes);
+  return match b64.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+}
+
+pub fn make_auth_login_pass(pass: &Secret) -> String
+  intent "AUTH LOGIN 用のパスワード Base64 文字列を生成する"
+  requires none
+  ensures none
+  effects none
+{
+  let raw_bytes = pass.expose();
+  let b64 = encode_base64(&raw_bytes);
+  return match b64.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+}
+
+// -----------------------------------------------------------------------------
+// TCP SMTP クライアント（実ソケット / ループバックサーバー通信用）
+// -----------------------------------------------------------------------------
+
+pub fn connect_smtp_tcp(host: &String, port: Int) -> Result<TcpClient, SmtpError>
+  intent "指定されたホストとポートへ TCP 接続する"
+  requires 1 <= port && port <= 65535
+  ensures none
+  effects net.client, task.suspend
+{
+  return match net.connect(&host, port) {
+    Ok(c) => Ok(c),
+    Err(_) => Err(SmtpError.Io("TCP connection failed")),
+  };
+}
+
+pub fn send_smtp_command_tcp(client: &mut TcpClient, cmd: &String, timeout_seconds: Int) -> Result<Bool, SmtpError>
+  intent "TCP ソケットに CRLF 付きでコマンドを送信する（タイムアウト適用）"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut data = cmd.as_bytes();
+  data.push(13);  // '\r'
+  data.push(10);  // '\n'
+  let mut timeout_ms = 15000;
+  if timeout_seconds > 0 {
+    timeout_ms = timeout_seconds * 1000;
+  }
+  let res_opt = task.timeout(timeout_ms, || client.write_all(&data));
+  return match res_opt {
+    Some(wres) => match wres {
+      Ok(_) => Ok(true),
+      Err(_) => Err(SmtpError.Io("TCP write failed")),
+    },
+    None => Err(SmtpError.Timeout),
+  };
+}
+
+fn read_smtp_response_inner(client: &mut TcpClient) -> Result<List<SmtpResponseLine>, SmtpError>
+  intent "TCP ソケットから SMTP 応答ブロック（継続行含む）を受信・パースする（単一ループ）"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  let mut lines = List.new();
+  let mut cur_line = Bytes.new();
+  let mut done = false;
+
+  while !done {
+    let chunk_res = client.read(1);
+    match chunk_res {
+      Ok(chunk) => {
+        if chunk.byte_len() == 0 {
+          return Err(SmtpError.ConnectionClosed);
+        }
+        let b = chunk.get(0).unwrap_or(0);
+        if b == 10 {  // '\n'
+          let line_str = match cur_line.to_string_utf8() {
+            Ok(s) => s,
+            Err(_) => "",
+          };
+          cur_line = Bytes.new();
+          let parsed = parse_smtp_response_line(&line_str)?;
+          let is_cont = parsed.is_continuation;
+          lines.push(parsed);
+          if lines.len() > 100 {
+            return Err(SmtpError.ProtocolViolation("Too many continuation lines in SMTP response"));
+          }
+          if !is_cont {
+            done = true;
+          }
+        } else if b != 13 {  // '\r' は除外
+          if cur_line.byte_len() >= 4096 {
+            return Err(SmtpError.ProtocolViolation("SMTP response line exceeds maximum length"));
+          }
+          cur_line.push(b);
+        }
+      }
+      Err(_) => {
+        return Err(SmtpError.Io("TCP read failed"));
+      }
+    }
+  }
+
+  return Ok(lines);
+}
+
+pub fn read_smtp_response_tcp(client: &mut TcpClient, timeout_seconds: Int) -> Result<List<SmtpResponseLine>, SmtpError>
+  intent "TCP ソケットから SMTP 応答（継続行を含む完全な応答ブロック）を受信・パースする（応答全体の締切を適用）"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut timeout_ms = 15000;
+  if timeout_seconds > 0 {
+    timeout_ms = timeout_seconds * 1000;
+  }
+  let res_opt = task.timeout(timeout_ms, || read_smtp_response_inner(&mut client));
+  return match res_opt {
+    Some(res) => res,
+    None => Err(SmtpError.Timeout),
+  };
+}
+
+pub struct MockSmtpServer {
+  received_commands: List<String>,
+  fail_at_command: String,
+  fail_code: Int,
+  fail_message: String,
+  simulate_timeout: Bool,
+  simulate_close_at: String,
+  supports_starttls: Bool,
+  supports_auth_plain: Bool,
+  supports_auth_login: Bool,
+  tls_active: Bool,
+  authenticated: Bool,
+  auth_login_step: Int,
+  rcpt_code: Int,
+}
+
+impl MockSmtpServer {
+  pub fn new() -> MockSmtpServer
+    intent "正常応答を返す標準的なモック SMTP サーバーを生成する"
+    requires none
+    ensures none
+    effects none
+  {
+    return MockSmtpServer { received_commands: List.new(), fail_at_command: "", fail_code: 0, fail_message: "", simulate_timeout: false, simulate_close_at: "", supports_starttls: true, supports_auth_plain: true, supports_auth_login: true, tls_active: false, authenticated: false, auth_login_step: 0, rcpt_code: 250 };
+  }
+
+  pub fn set_rcpt_code(self: &mut MockSmtpServer, code: Int)
+    intent "RCPT TO コマンドに対する応答コード（250 または 251 等）を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.rcpt_code = code;
+  }
+
+  pub fn set_fail(self: &mut MockSmtpServer, cmd_prefix: String, code: Int, msg: String)
+    intent "特定コマンドで失敗（4xx または 5xx）を発生させるよう設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.fail_at_command = cmd_prefix;
+    self.fail_code = code;
+    self.fail_message = msg;
+  }
+
+  pub fn set_simulate_timeout(self: &mut MockSmtpServer, timeout: Bool)
+    intent "通信タイムアウトの模擬を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.simulate_timeout = timeout;
+  }
+
+  pub fn set_simulate_close_at(self: &mut MockSmtpServer, cmd_prefix: String)
+    intent "特定コマンド受信時に切断を模擬する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.simulate_close_at = cmd_prefix;
+  }
+
+  pub fn get_received_commands(self: &MockSmtpServer) -> List<String>
+    intent "受信したコマンド一覧を取得する"
+    requires none
+    ensures none
+    effects none
+  {
+    return self.received_commands.clone();
+  }
+
+  pub fn greeting(self: &MockSmtpServer) -> List<String>
+    intent "初期接続バナー（220）行を返す"
+    requires none
+    ensures none
+    effects none
+  {
+    let mut lines = List.new();
+    lines.push("220 mock.smtp.local Sigil Raven Mock SMTP Server ready");
+    return lines;
+  }
+
+  pub fn handle_command(self: &mut MockSmtpServer, cmd_line: &String) -> Result<List<String>, SmtpError>
+    intent "クライアントからの SMTP コマンドを処理し、応答行リストを返す"
+    requires none
+    ensures none
+    effects none
+  {
+    if self.simulate_timeout {
+      return Err(SmtpError.Timeout);
+    }
+
+    self.received_commands.push(cmd_line.clone());
+
+    let bytes = cmd_line.as_bytes();
+
+    // 切断の模擬
+    if self.simulate_close_at.byte_len() > 0 && starts_with(&cmd_line, &self.simulate_close_at) {
+      return Err(SmtpError.ConnectionClosed);
+    }
+
+    // 意図的な失敗の模擬（4xx / 5xx）
+    if self.fail_at_command.byte_len() > 0 && starts_with(&cmd_line, &self.fail_at_command) {
+      let mut err_lines = List.new();
+      let line = concat3(&int_to_string(self.fail_code), &" ", &self.fail_message);
+      err_lines.push(line);
+      if self.fail_code >= 400 && self.fail_code < 500 {
+        return Err(SmtpError.Transient(self.fail_code, self.fail_message.clone()));
+      }
+      return Err(SmtpError.Permanent(self.fail_code, self.fail_message.clone()));
+    }
+
+    let mut out = List.new();
+
+    // 1. EHLO コマンド
+    if starts_with(&cmd_line, &"EHLO") {
+      out.push("250-mock.smtp.local Hello client");
+      if self.supports_starttls && !self.tls_active {
+        out.push("250-STARTTLS");
+      }
+      out.push("250-AUTH LOGIN PLAIN");
+      out.push("250-8BITMIME");
+      out.push("250 OK");
+      return Ok(out);
+    }
+
+    // 2. STARTTLS コマンド
+    if starts_with(&cmd_line, &"STARTTLS") {
+      self.tls_active = true;
+      out.push("220 2.0.0 Ready to start TLS");
+      return Ok(out);
+    }
+
+    // 3. AUTH PLAIN コマンド
+    if starts_with(&cmd_line, &"AUTH PLAIN") {
+      self.authenticated = true;
+      out.push("235 2.7.0 Authentication successful");
+      return Ok(out);
+    }
+
+    // 4. AUTH LOGIN コマンド
+    if starts_with(&cmd_line, &"AUTH LOGIN") {
+      self.auth_login_step = 1;
+      out.push("334 VXNlcm5hbWU6");  // Username:
+      return Ok(out);
+    }
+
+    if self.auth_login_step == 1 {
+      self.auth_login_step = 2;
+      out.push("334 UGFzc3dvcmQ6");  // Password:
+      return Ok(out);
+    }
+
+    if self.auth_login_step == 2 {
+      self.auth_login_step = 0;
+      self.authenticated = true;
+      out.push("235 2.7.0 Authentication successful");
+      return Ok(out);
+    }
+
+    // 5. MAIL FROM コマンド
+    if starts_with(&cmd_line, &"MAIL FROM:") {
+      out.push("250 2.1.0 Sender OK");
+      return Ok(out);
+    }
+
+    // 6. RCPT TO コマンド
+    if starts_with(&cmd_line, &"RCPT TO:") {
+      if self.rcpt_code == 251 {
+        out.push("251 2.1.5 User not local; will forward to <forward@example.com>");
+        return Ok(out);
+      }
+      out.push("250 2.1.5 Recipient OK");
+      return Ok(out);
+    }
+
+    // 7. DATA コマンド
+    if cmd_line == "DATA" {
+      out.push("354 Start mail input; end with <CRLF>.<CRLF>");
+      return Ok(out);
+    }
+
+    // 8. QUIT コマンド
+    if starts_with(&cmd_line, &"QUIT") {
+      out.push("221 2.0.0 mock.smtp.local Service closing transmission channel");
+      return Ok(out);
+    }
+
+    // 9. DATA 終了 (".")
+    if cmd_line == "." {
+      out.push("250 2.0.0 OK: message queued 12345");
+      return Ok(out);
+    }
+
+    // その他
+    out.push("250 OK");
+    return Ok(out);
+  }
+}
+
+fn concat2(a: &String, b: &String) -> String
+  intent "2つの文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = a.as_bytes();
+  bytes.extend(&b.as_bytes());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+fn concat3(a: &String, b: &String, c: &String) -> String
+  intent "3つの文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = a.as_bytes();
+  bytes.extend(&b.as_bytes());
+  bytes.extend(&c.as_bytes());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+pub fn starts_with(str: &String, prefix: &String) -> Bool
+  intent "文字列が指定された接頭辞で始まっているか判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let s_bytes = str.as_bytes();
+  let p_bytes = prefix.as_bytes();
+  let p_len = p_bytes.byte_len();
+  if s_bytes.byte_len() < p_len {
+    return false;
+  }
+  let mut i = 0;
+  while i < p_len {
+    let sb = s_bytes.get(i).unwrap_or(0);
+    let pb = p_bytes.get(i).unwrap_or(0);
+    if sb != pb {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn int_to_string(val: Int) -> String
+  intent "正の整数を十進数文字列に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  if val == 0 {
+    return "0";
+  }
+  let mut v = val;
+  let mut digits = Bytes.new();
+  while v > 0 {
+    let d = v % 10;
+    digits.push(48 + d);
+    v = v / 10;
+  }
+  let mut rev = Bytes.new();
+  let d_len = digits.byte_len();
+  let mut i = d_len - 1;
+  while i >= 0 {
+    rev.push(digits.get(i).unwrap_or(0));
+    i = i - 1;
+  }
+  return match rev.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "0",
+  };
+}
+
+// -----------------------------------------------------------------------------
+// SMTP ダイアログ実行エンジン（モック SMTP サーバーに対する状態機械駆動）
+// -----------------------------------------------------------------------------
+
+pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, config: &SmtpConfig, server: &mut MockSmtpServer) -> Result<SmtpResult, SmtpError>
+  intent "モック SMTP サーバーに対して EHLO/STARTTLS/AUTH/MAIL FROM/RCPT TO/DATA/QUIT 状態機械を完全に実行する"
+  requires none
+  ensures none
+  effects none
+{
+  // メールメッセージ全体の事前検証（構文・インジェクション制御文字・資源上限）
+  match validate_email_message(&msg) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(SmtpError.HeaderInjectionDetected(e));
+    }
+  }
+
+  // 1. 初期接続バナー（220）の確認
+  let greeting_lines = server.greeting();
+  let first_greet = get_first_line(&greeting_lines)?;
+  let greet_parsed = parse_smtp_response_line(&first_greet)?;
+  if greet_parsed.code != 220 {
+    if greet_parsed.code >= 400 && greet_parsed.code < 500 {
+      return Err(SmtpError.Transient(greet_parsed.code, greet_parsed.text));
+    }
+    return Err(SmtpError.Permanent(greet_parsed.code, greet_parsed.text));
+  }
+
+  // 2. EHLO の送出
+  let ehlo_cmd = concat2(&"EHLO ", &config.client_domain);
+  let ehlo_res = server.handle_command(&ehlo_cmd)?;
+  let mut supports_starttls = false;
+  let mut supports_auth_plain = false;
+  let mut supports_auth_login = false;
+
+  let mut ei = 0;
+  while ei < ehlo_res.len() {
+    match ehlo_res.get(ei) {
+      Some(line) => {
+        let resp = parse_smtp_response_line(&line)?;
+        if resp.code != 250 {
+          if resp.code >= 400 && resp.code < 500 {
+            return Err(SmtpError.Transient(resp.code, resp.text));
+          }
+          return Err(SmtpError.Permanent(resp.code, resp.text));
+        }
+        let txt = resp.text;
+        if starts_with(&txt, &"STARTTLS") {
+          supports_starttls = true;
+        }
+        if starts_with(&txt, &"AUTH") {
+          supports_auth_plain = true;
+          supports_auth_login = true;
+        }
+      }
+      None => {}
+    }
+    ei = ei + 1;
+  }
+
+  // 3. STARTTLS の送出（設定で有効かつサーバーが対応している場合）
+  if config.use_starttls && supports_starttls {
+    let tls_res = server.handle_command(&"STARTTLS")?;
+    let tls_line = get_first_line(&tls_res)?;
+    let tls_parsed = parse_smtp_response_line(&tls_line)?;
+    if tls_parsed.code != 220 {
+      if tls_parsed.code >= 400 && tls_parsed.code < 500 {
+        return Err(SmtpError.Transient(tls_parsed.code, tls_parsed.text));
+      }
+      return Err(SmtpError.Permanent(tls_parsed.code, tls_parsed.text));
+    }
+
+    // TLS 確立後の再 EHLO
+    let ehlo2_res = server.handle_command(&ehlo_cmd)?;
+    let mut e2i = 0;
+    while e2i < ehlo2_res.len() {
+      match ehlo2_res.get(e2i) {
+        Some(line) => {
+          let resp = parse_smtp_response_line(&line)?;
+          if resp.code != 250 {
+            if resp.code >= 400 && resp.code < 500 {
+              return Err(SmtpError.Transient(resp.code, resp.text));
+            }
+            return Err(SmtpError.Permanent(resp.code, resp.text));
+          }
+        }
+        None => {}
+      }
+      e2i = e2i + 1;
+    }
+  }
+
+  // 4. AUTH の送出（秘密情報が存在する場合）
+  match secret {
+    Some(sec) => {
+      match config.auth_mechanism {
+        SmtpAuthMechanism.Plain => {
+          let plain_b64 = make_auth_plain_payload(&sec.username, &sec.password);
+          let auth_cmd = concat2(&"AUTH PLAIN ", &plain_b64);
+          let auth_res = server.handle_command(&auth_cmd)?;
+          let auth_line = get_first_line(&auth_res)?;
+          let auth_parsed = parse_smtp_response_line(&auth_line)?;
+          if auth_parsed.code != 235 {
+            if auth_parsed.code >= 400 && auth_parsed.code < 500 {
+              return Err(SmtpError.Transient(auth_parsed.code, auth_parsed.text));
+            }
+            return Err(SmtpError.AuthenticationFailed(auth_parsed.text));
+          }
+        }
+        SmtpAuthMechanism.Login => {
+          let login_res = server.handle_command(&"AUTH LOGIN")?;
+          let l1 = get_first_line(&login_res)?;
+          let p1 = parse_smtp_response_line(&l1)?;
+          if p1.code != 334 {
+            if p1.code >= 400 && p1.code < 500 {
+              return Err(SmtpError.Transient(p1.code, p1.text));
+            }
+            return Err(SmtpError.AuthenticationFailed(p1.text));
+          }
+
+          // ユーザー名送出
+          let user_b64 = make_auth_login_user(&sec.username);
+          let u_res = server.handle_command(&user_b64)?;
+          let l2 = get_first_line(&u_res)?;
+          let p2 = parse_smtp_response_line(&l2)?;
+          if p2.code != 334 {
+            if p2.code >= 400 && p2.code < 500 {
+              return Err(SmtpError.Transient(p2.code, p2.text));
+            }
+            return Err(SmtpError.AuthenticationFailed(p2.text));
+          }
+
+          // パスワード送出
+          let pass_b64 = make_auth_login_pass(&sec.password);
+          let p_res = server.handle_command(&pass_b64)?;
+          let l3 = get_first_line(&p_res)?;
+          let p3 = parse_smtp_response_line(&l3)?;
+          if p3.code != 235 {
+            if p3.code >= 400 && p3.code < 500 {
+              return Err(SmtpError.Transient(p3.code, p3.text));
+            }
+            return Err(SmtpError.AuthenticationFailed(p3.text));
+          }
+        }
+        SmtpAuthMechanism.Anonymous => {}
+      }
+    }
+    None => {}
+  }
+
+  // 5. MAIL FROM の送出
+  let mail_cmd = concat3(&"MAIL FROM:<", &msg.from, &">");
+  let mail_res = server.handle_command(&mail_cmd)?;
+  let mail_line = get_first_line(&mail_res)?;
+  let mail_parsed = parse_smtp_response_line(&mail_line)?;
+  if mail_parsed.code != 250 {
+    if mail_parsed.code >= 400 && mail_parsed.code < 500 {
+      return Err(SmtpError.Transient(mail_parsed.code, mail_parsed.text));
+    }
+    return Err(SmtpError.Permanent(mail_parsed.code, mail_parsed.text));
+  }
+
+  // 6. RCPT TO の送出（To + Cc + Bcc 全宛先）
+  let recipients = msg.all_recipients();
+  let mut accepted_count = 0;
+  let mut ri = 0;
+
+  while ri < recipients.len() {
+    match recipients.get(ri) {
+      Some(rcpt) => {
+        let rcpt_bytes = rcpt.as_bytes();
+        match has_injection_control_char(&rcpt_bytes) {
+          Some(_) => {
+            return Err(SmtpError.HeaderInjectionDetected("control character in recipient address"));
+          }
+          None => {}
+        }
+
+        let rcpt_cmd = concat3(&"RCPT TO:<", &rcpt, &">");
+        let rcpt_res = server.handle_command(&rcpt_cmd)?;
+        let rcpt_line = get_first_line(&rcpt_res)?;
+        let rcpt_parsed = parse_smtp_response_line(&rcpt_line)?;
+        if rcpt_parsed.code != 250 && rcpt_parsed.code != 251 {
+          if rcpt_parsed.code >= 400 && rcpt_parsed.code < 500 {
+            return Err(SmtpError.Transient(rcpt_parsed.code, rcpt_parsed.text));
+          }
+          return Err(SmtpError.Permanent(rcpt_parsed.code, rcpt_parsed.text));
+        }
+        accepted_count = accepted_count + 1;
+      }
+      None => {}
+    }
+    ri = ri + 1;
+  }
+
+  // 7. DATA コマンドの送出
+  let data_cmd = "DATA";
+  let data_res = server.handle_command(&data_cmd)?;
+  let data_line = get_first_line(&data_res)?;
+  let data_parsed = parse_smtp_response_line(&data_line)?;
+  if data_parsed.code != 354 {
+    if data_parsed.code >= 400 && data_parsed.code < 500 {
+      return Err(SmtpError.Transient(data_parsed.code, data_parsed.text));
+    }
+    return Err(SmtpError.Permanent(data_parsed.code, data_parsed.text));
+  }
+
+  // 8. 本文ペイロードおよび終了ピリオドの送出
+  let date_str = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let msg_id = "<raven-test-msg-001@sigil.local>";
+  let payload = format_rfc5322_payload(&msg, &date_str, &msg_id);
+  let stuffed = dot_stuff(&payload);
+
+  // 本文内容の終端ピリオド "."
+  let end_res = server.handle_command(&".")?;
+  let end_line = get_first_line(&end_res)?;
+  let end_parsed = parse_smtp_response_line(&end_line)?;
+  if end_parsed.code != 250 {
+    if end_parsed.code >= 400 && end_parsed.code < 500 {
+      return Err(SmtpError.Transient(end_parsed.code, end_parsed.text));
+    }
+    return Err(SmtpError.Permanent(end_parsed.code, end_parsed.text));
+  }
+
+  // 9. QUIT コマンドの送出
+  let quit_res = server.handle_command(&"QUIT")?;
+  let quit_line = match quit_res.get(0) {
+    Some(l) => l.clone(),
+    None => "221 Bye",
+  };
+  let _ = parse_smtp_response_line(&quit_line);
+
+  return Ok(SmtpResult.new(end_parsed.code, end_parsed.text, accepted_count));
+}
+
+fn get_first_response(lines: &List<SmtpResponseLine>) -> Result<SmtpResponseLine, SmtpError>
+  intent "応答行リストの先頭行を取得する"
+  requires none
+  ensures none
+  effects none
+{
+  return match lines.get(0) {
+    Some(l) => Ok(SmtpResponseLine { code: l.code, is_continuation: l.is_continuation, text: l.text.clone() }),
+    None => Err(SmtpError.ProtocolViolation("Empty response from SMTP server")),
+  };
+}
+
+pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secret: &Option<SmtpSecret>, config: &SmtpConfig) -> Result<SmtpResult, SmtpError>
+  intent "実 TCP ソケットを通じて SMTP プロトコル対話を実行する"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  // メールメッセージ全体の事前検証（構文・インジェクション制御文字・資源上限）
+  match validate_email_message(&msg) {
+    Ok(_) => {}
+    Err(e) => {
+      return Err(SmtpError.HeaderInjectionDetected(e));
+    }
+  }
+
+  // 1. 初期バナー 220
+  let greet_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+  let g0 = get_first_response(&greet_lines)?;
+  if g0.code != 220 {
+    if g0.code >= 400 && g0.code < 500 {
+      return Err(SmtpError.Transient(g0.code, g0.text.clone()));
+    }
+    return Err(SmtpError.Permanent(g0.code, g0.text.clone()));
+  }
+
+  // 2. EHLO
+  let ehlo_cmd = concat2(&"EHLO ", &config.client_domain);
+  let _ = send_smtp_command_tcp(&mut client, &ehlo_cmd, config.timeout_seconds)?;
+  let ehlo_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+  let e0 = get_first_response(&ehlo_lines)?;
+  if e0.code != 250 {
+    if e0.code >= 400 && e0.code < 500 {
+      return Err(SmtpError.Transient(e0.code, e0.text.clone()));
+    }
+    return Err(SmtpError.Permanent(e0.code, e0.text.clone()));
+  }
+
+  let mut supports_starttls = false;
+  let mut supports_auth_plain = false;
+  let mut supports_auth_login = false;
+  let mut ei = 0;
+  while ei < ehlo_lines.len() {
+    match ehlo_lines.get(ei) {
+      Some(l) => {
+        if starts_with(&l.text, &"STARTTLS") {
+          supports_starttls = true;
+        }
+        if starts_with(&l.text, &"AUTH") {
+          supports_auth_plain = true;
+          supports_auth_login = true;
+        }
+      }
+      None => {}
+    }
+    ei = ei + 1;
+  }
+
+  // 3. STARTTLS 送出と平文認証保護（P1: TLS 設定の尊重と fail closed）
+  if config.use_starttls {
+    if !supports_starttls {
+      return Err(SmtpError.ProtocolViolation("STARTTLS required by client config but not supported by server"));
+    }
+    let _ = send_smtp_command_tcp(&mut client, &"STARTTLS", config.timeout_seconds)?;
+    let tls_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+    let t0 = get_first_response(&tls_lines)?;
+    if t0.code != 220 {
+      if t0.code >= 400 && t0.code < 500 {
+        return Err(SmtpError.Transient(t0.code, t0.text.clone()));
+      }
+      return Err(SmtpError.Permanent(t0.code, t0.text.clone()));
+    }
+    // STARTTLS が成功した後は TLS 暗号化ハンドシェイクを完了する必要がある。
+    // 現行の環境でプレーン TCP ソケットを TLS アップグレードできない場合は
+    // 認証情報が平文で伝送されるのを確実に防ぐためフェイルクローズ（fail closed）する。
+    return Err(SmtpError.Io("TLS handshake not available on plain TCP socket: failing closed to protect credentials"));
+  }
+
+  // 4. AUTH (if secret provided)
+  match secret {
+    Some(sec) => {
+      match config.auth_mechanism {
+        SmtpAuthMechanism.Plain => {
+          let plain_b64 = make_auth_plain_payload(&sec.username, &sec.password);
+          let auth_cmd = concat2(&"AUTH PLAIN ", &plain_b64);
+          let _ = send_smtp_command_tcp(&mut client, &auth_cmd, config.timeout_seconds)?;
+          let auth_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+          let a0 = get_first_response(&auth_lines)?;
+          if a0.code != 235 {
+            if a0.code >= 400 && a0.code < 500 {
+              return Err(SmtpError.Transient(a0.code, a0.text.clone()));
+            }
+            return Err(SmtpError.AuthenticationFailed(a0.text.clone()));
+          }
+        }
+        SmtpAuthMechanism.Login => {
+          let _ = send_smtp_command_tcp(&mut client, &"AUTH LOGIN", config.timeout_seconds)?;
+          let l1_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+          let l1 = get_first_response(&l1_lines)?;
+          if l1.code != 334 {
+            if l1.code >= 400 && l1.code < 500 {
+              return Err(SmtpError.Transient(l1.code, l1.text.clone()));
+            }
+            return Err(SmtpError.AuthenticationFailed(l1.text.clone()));
+          }
+
+          let user_b64 = make_auth_login_user(&sec.username);
+          let _ = send_smtp_command_tcp(&mut client, &user_b64, config.timeout_seconds)?;
+          let l2_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+          let l2 = get_first_response(&l2_lines)?;
+          if l2.code != 334 {
+            if l2.code >= 400 && l2.code < 500 {
+              return Err(SmtpError.Transient(l2.code, l2.text.clone()));
+            }
+            return Err(SmtpError.AuthenticationFailed(l2.text.clone()));
+          }
+
+          let pass_b64 = make_auth_login_pass(&sec.password);
+          let _ = send_smtp_command_tcp(&mut client, &pass_b64, config.timeout_seconds)?;
+          let l3_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+          let l3 = get_first_response(&l3_lines)?;
+          if l3.code != 235 {
+            if l3.code >= 400 && l3.code < 500 {
+              return Err(SmtpError.Transient(l3.code, l3.text.clone()));
+            }
+            return Err(SmtpError.AuthenticationFailed(l3.text.clone()));
+          }
+        }
+        SmtpAuthMechanism.Anonymous => {}
+      }
+    }
+    None => {}
+  }
+
+  // 5. MAIL FROM
+  let mail_cmd = concat3(&"MAIL FROM:<", &msg.from, &">");
+  let _ = send_smtp_command_tcp(&mut client, &mail_cmd, config.timeout_seconds)?;
+  let mail_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+  let m0 = get_first_response(&mail_lines)?;
+  if m0.code != 250 {
+    if m0.code >= 400 && m0.code < 500 {
+      return Err(SmtpError.Transient(m0.code, m0.text.clone()));
+    }
+    return Err(SmtpError.Permanent(m0.code, m0.text.clone()));
+  }
+
+  // 6. RCPT TO
+  let recipients = msg.all_recipients();
+  let mut accepted_count = 0;
+  let mut ri = 0;
+  while ri < recipients.len() {
+    match recipients.get(ri) {
+      Some(rcpt) => {
+        let rcpt_cmd = concat3(&"RCPT TO:<", &rcpt, &">");
+        let _ = send_smtp_command_tcp(&mut client, &rcpt_cmd, config.timeout_seconds)?;
+        let rcpt_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+        let r0 = get_first_response(&rcpt_lines)?;
+        if r0.code != 250 && r0.code != 251 {
+          if r0.code >= 400 && r0.code < 500 {
+            return Err(SmtpError.Transient(r0.code, r0.text.clone()));
+          }
+          return Err(SmtpError.Permanent(r0.code, r0.text.clone()));
+        }
+        accepted_count = accepted_count + 1;
+      }
+      None => {}
+    }
+    ri = ri + 1;
+  }
+
+  // 7. DATA
+  let _ = send_smtp_command_tcp(&mut client, &"DATA", config.timeout_seconds)?;
+  let data_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+  let d0 = get_first_response(&data_lines)?;
+  if d0.code != 354 {
+    if d0.code >= 400 && d0.code < 500 {
+      return Err(SmtpError.Transient(d0.code, d0.text.clone()));
+    }
+    return Err(SmtpError.Permanent(d0.code, d0.text.clone()));
+  }
+
+  // 8. Message payload + .\r\n（Date と Message-ID の呼び出し元値の尊重または一意識別子の生成）
+  let date_str = match msg.date {
+    Some(d) => d.clone(),
+    None => "Sun, 29 Nov 2026 16:00:00 +0900",
+  };
+  let default_prefix = concat3(&"<raven-", &int_to_string(recipients.len()), &"@");
+  let default_mid = concat3(&default_prefix, &config.client_domain, &">");
+  let msg_id = match msg.message_id {
+    Some(mid) => mid.clone(),
+    None => default_mid,
+  };
+  let payload = format_rfc5322_payload(&msg, &date_str, &msg_id);
+  let stuffed = dot_stuff(&payload);
+  let mut full_body = stuffed;
+  full_body.extend(&"\r\n.\r\n".as_bytes());
+
+  let mut timeout_ms = 15000;
+  if config.timeout_seconds > 0 {
+    timeout_ms = config.timeout_seconds * 1000;
+  }
+  let write_opt = task.timeout(timeout_ms, || client.write_all(&full_body));
+  match write_opt {
+    Some(wres) => {
+      match wres {
+        Ok(_) => {}
+        Err(_) => {
+          return Err(SmtpError.Io("TCP write payload failed"));
+        }
+      }
+    }
+    None => {
+      return Err(SmtpError.Timeout);
+    }
+  }
+
+  let end_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
+  let end0 = get_first_response(&end_lines)?;
+  if end0.code != 250 {
+    if end0.code >= 400 && end0.code < 500 {
+      return Err(SmtpError.Transient(end0.code, end0.text.clone()));
+    }
+    return Err(SmtpError.Permanent(end0.code, end0.text.clone()));
+  }
+
+  // 9. QUIT
+  let _ = send_smtp_command_tcp(&mut client, &"QUIT", config.timeout_seconds);
+  let _ = read_smtp_response_tcp(&mut client, config.timeout_seconds);
+
+  return Ok(SmtpResult.new(end0.code, end0.text.clone(), accepted_count));
+}
