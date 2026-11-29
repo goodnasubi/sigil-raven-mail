@@ -147,4 +147,4 @@ python3 "$repo_root/tests/stage4_http.py" "$scratch/raven-http" "$scratch/sigix-
 run_entry stage5_buffer_test "Stage 5 telemetry buffer limits"
 "$sigil" check --root "$root" "$root/stage5_argus_fixture.sigil"
 "$sigil" build --raw-argv --root "$root" "$root/stage5_argus_fixture.sigil" main -o "$scratch/argus-receiver"
-python3 "$repo_root/tests/stage5_observability.py" "$scratch/raven-http" "$scratch/rune-token" "$scratch/argus-receiver"
+python3 -B "$repo_root/tests/stage5_observability.py" "$scratch/raven-http" "$scratch/rune-token" "$scratch/argus-receiver"

@@ -184,21 +184,9 @@ def main(raven_bin, rune_bin, argus_bin):
         send(raven_port, mail(to=addresses + ["extra@example.test"]), 413, headers)
         send(raven_port, mail(send_at="tomorrow"), 400, headers)
         send(raven_port, mail(send_at=int(time.time()) + 86410), 400, headers)
-        max_start = time.monotonic()
-        async_id = send(raven_port, payload, 202, headers, timeout=120)
-        max_accepted = time.monotonic() - max_start
-        wait_for(lambda: len(relay.delivered) == 1, "maximum envelope was not delivered", timeout=120)
-        max_delivered = time.monotonic() - max_start
-        assert relay.delivered[0][1] == addresses
-        decoded = email.message_from_bytes(relay.delivered[0][2], policy=email.policy.default)
-        assert decoded.get_body().get_content().startswith(BODY)
-        assert [part.get_payload(decode=True) for part in decoded.iter_attachments()] == [
-            base64.b64decode(attachment["data_base64"]),
-            base64.b64decode(attachment["data_base64"]),
-        ]
-
-        # Argus is unavailable during the maximum-size delivery. Give the sender
-        # a whole flush interval to count the resulting losses before restoring it.
+        outage_id = send(raven_port, mail(to=[ADDRESS]), 202, headers)
+        wait_for(lambda: len(relay.delivered) == 1, "Argus outage interrupted delivery")
+        # Let the sender finish accounting for the three logs before restoring Argus.
         time.sleep(1.3)
         argus = stack.enter_context(process([argus_bin, str(root / "argus-db"), str(argus_port)]))
         wait_listening(argus, argus_port)
@@ -229,12 +217,25 @@ def main(raven_bin, rune_bin, argus_bin):
         assert len(retry_times) == 2 and retry_times[1] >= retry_times[0] + 30
         assert len(relay.delivered) == 3
 
-        # The configured secret is loaded, and a relay reflects the same canary
-        # in a failing SMTP reply. Both sources must stay out of telemetry.
+        max_start = time.monotonic()
+        async_id = send(raven_port, payload, 202, headers, timeout=120)
+        max_accepted = time.monotonic() - max_start
+        wait_for(lambda: len(relay.delivered) == 4, "maximum envelope was not delivered", timeout=120)
+        max_delivered = time.monotonic() - max_start
+        assert relay.delivered[3][1] == addresses
+        decoded = email.message_from_bytes(relay.delivered[3][2], policy=email.policy.default)
+        assert decoded.get_body().get_content().startswith(BODY)
+        assert [part.get_payload(decode=True) for part in decoded.iter_attachments()] == [
+            base64.b64decode(attachment["data_base64"]),
+            base64.b64decode(attachment["data_base64"]),
+        ]
+
         assert not ingest.rejected, "Argus rejected a Raven record"
         raven.terminate()
         raven.wait(timeout=5)
         time.sleep(1.1)
+        # The configured secret is loaded, and a relay reflects the same canary
+        # in a failing SMTP reply. Both sources must stay out of telemetry.
         start_raven(secret_raven_port, secret_relay.server_address[1], smtp_secret, "secret")
         send(secret_raven_port, mail(to=[ADDRESS]), 502, headers, sync)
         recipient_hash = hashlib.sha256(ADDRESS.encode()).hexdigest()
@@ -281,7 +282,7 @@ def main(raven_bin, rune_bin, argus_bin):
         for sensitive in (ADDRESS.encode(), b"private-49@example.test", BODY.encode(),
                           SUBJECT.encode(), ATTACHMENT, attachment["data_base64"][:64].encode(),
                           attachment["name"].encode(), PASSWORD, base64.b64encode(PASSWORD),
-                          authorization, authorization.split()[1], async_id.encode(), delay_id.encode()):
+                          authorization, authorization.split()[1], async_id.encode(), outage_id.encode(), delay_id.encode()):
             assert sensitive not in output, "protected input was found in Raven output"
 
     print("Stage 5 Argus ingest, outage recovery, privacy, maximum load and delayed delivery passed.")
