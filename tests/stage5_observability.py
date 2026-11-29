@@ -205,14 +205,15 @@ def main(raven_bin, rune_bin, argus_bin):
         wait_for(lambda: metric(ingest.accepted, "raven_telemetry_dropped_total", 3),
                  "Argus did not receive the cumulative outage count", timeout=22)
 
-        scheduled = int(time.time()) + 4
+        scheduled = int(time.time()) + 8
         delay_id = send(raven_port, mail(to=[ADDRESS], subject=SUBJECT, text_body=BODY,
                                        send_at=scheduled), 202, headers)
+        assert int(time.time()) < scheduled, "fixture did not submit mail before its deadline"
         send(raven_port, mail(send_at=scheduled), 400, headers, "/mail/send?sync=true")
-        time.sleep(0.8)
-        assert len(relay.delivered) == 1, "scheduled mail was delivered early"
         wait_for(lambda: len(relay.delivered) == 2, "scheduled mail was not delivered")
         assert relay.delivered[1][0] >= scheduled
+        attempts = [ts for ts, address in relay.attempted if address == ADDRESS]
+        assert len(attempts) == 2 and attempts[-1] >= scheduled, "SMTP was attempted early"
 
         sync = "/mail/send?sync=true"
         send(raven_port, mail(to=["reject@example.test"], subject=SUBJECT, text_body=BODY,
