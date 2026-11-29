@@ -33,6 +33,8 @@ pub enum SendStatus {
   Sending,
   Delivered,
   Failed,
+  RetryPending,
+  DeadLettered,
 }
 
 pub enum SendOutcome {
@@ -125,6 +127,13 @@ fn initialize(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
   ensures none
   effects fs
 {
+  if !rel_table_exists(&database, &mut tx, &"raven_queue_owners")? {
+    let mut owners = List.new();
+    owners.push(column("mail_id", tag_str()));
+    owners.push(column("job_id", tag_int()));
+    let _ = rel_create_table(&database, &mut tx, &"raven_queue_owners", &owners, &"mail_id")?;
+    let _ = rel_create_index(&database, &mut tx, &"raven_queue_job", &"raven_queue_owners", &"job_id", true)?;
+  }
   if rel_table_exists(&database, &mut tx, &table())? {
     return Ok(true);
   }
@@ -310,6 +319,10 @@ fn decode(row: &List<Value>) -> Result<SendRecord, DbError>
     status = SendStatus.Delivered;
   } else if code == 3 {
     status = SendStatus.Failed;
+  } else if code == 4 {
+    status = SendStatus.RetryPending;
+  } else if code == 5 {
+    status = SendStatus.DeadLettered;
   } else if code != 0 {
     return Err(DbError.Corrupt("invalid send record status"));
   }
@@ -350,7 +363,7 @@ fn accept_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, key: &Bytes,
       if read_int(&existing, 9)? > now {
         return Ok(Acceptance.Duplicate(decode(&existing)?));
       }
-      let _ = rel_delete(&database, &mut tx, &table(), &Value.StrVal(read_str(&existing, 0)?))?;
+      delete_record(&database, &mut tx, &read_str(&existing, 0)?)?;
     }
     None => {}
   }
@@ -364,6 +377,19 @@ pub fn accept(store: &mut SendRecords, mail_id: &String, idempotency_key: &Optio
   requires none
   ensures none
   effects fs
+{
+  let key = validated_key(&mail_id, &idempotency_key, &msg, now)?;
+  let hashes = hash_recipients(&msg);
+  let mut tx = start(&mut store)?;
+  let outcome = accept_in_tx(&store.database, &mut tx, &mail_id, &key, &hashes, now);
+  return settle(&mut store, &mut tx, outcome);
+}
+
+fn validated_key(mail_id: &String, idempotency_key: &Option<String>, msg: &EmailMessage, now: Int) -> Result<Bytes, SendRecordError>
+  intent "有効な依頼の冪等キーをハッシュに変換する。"
+  requires none
+  ensures none
+  effects none
 {
   if !valid_mail_id(&mail_id) {
     return Err(SendRecordError.InvalidMailId);
@@ -381,11 +407,7 @@ pub fn accept(store: &mut SendRecords, mail_id: &String, idempotency_key: &Optio
     Some(explicit) => explicit.clone(),
     None => mail_id.clone(),
   };
-  let key = sha256(&effective_key.as_bytes());
-  let hashes = hash_recipients(&msg);
-  let mut tx = start(&mut store)?;
-  let outcome = accept_in_tx(&store.database, &mut tx, &mail_id, &key, &hashes, now);
-  return settle(&mut store, &mut tx, outcome);
+  return Ok(sha256(&effective_key.as_bytes()));
 }
 
 fn start(store: &mut SendRecords) -> Result<Tx, SendRecordError>
@@ -466,7 +488,7 @@ fn transition_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, now: Int
   if next == 1 {
     attempts = attempts + 1;
     attempted = now;
-  } else {
+  } else if next != 4 {
     completed = now;
   }
   let updated = encode(&mail_id, &read_bytes(&row, 1)?, &read_bytes(&row, 2)?, next, attempts, submitted, attempted, completed, code, now + retention_seconds());
@@ -530,7 +552,7 @@ fn purge_in_tx(database: &Database, tx: &mut Tx, now: Int) -> Result<Int, DbErro
   while count < expired.len() {
     match expired.get(count) {
       Some(row) => {
-        let _ = rel_delete(&database, &mut tx, &table(), &Value.StrVal(read_str(&row, 0)?))?;
+        delete_record(&database, &mut tx, &read_str(&row, 0)?)?;
       }
       None => {
         return Err(DbError.Corrupt("missing expired send record"));
@@ -552,5 +574,183 @@ pub fn purge_expired(store: &mut SendRecords, now: Int) -> Result<Int, SendRecor
   }
   let mut tx = start(&mut store)?;
   let outcome = purge_in_tx(&store.database, &mut tx, now);
+  return settle(&mut store, &mut tx, outcome);
+}
+
+fn delete_record(database: &Database, tx: &mut Tx, mail_id: &String) -> Result<Bool, DbError>
+  intent "期限切れの記録とキュージョブとの対応を同時に削除する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = Value.StrVal(mail_id.clone());
+  let _ = rel_delete(&database, &mut tx, &"raven_queue_owners", &key)?;
+  return rel_delete(&database, &mut tx, &table(), &key);
+}
+
+fn queue_transition_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, job_id: Int, now: Int, next: Int, code: Int) -> Result<Result<Bool, SendRecordError>, DbError>
+  intent "同じ Herald ジョブにだけ再試行と DLQ 記録を許可する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = Value.StrVal(mail_id.clone());
+  let row = rel_get(&database, &mut tx, &table(), &key)?.unwrap_or(List.new());
+  if row.len() == 0 || now >= read_int(&row, 9)? {
+    return Ok(Ok(false));
+  }
+  let status = read_int(&row, 3)?;
+  let owner = rel_get(&database, &mut tx, &"raven_queue_owners", &key)?;
+  match owner {
+    Some(binding) => {
+      if read_int(&binding, 1)? != job_id {
+        return Ok(Ok(false));
+      }
+    }
+    None => {
+      if next != 1 || status != 0 {
+        return Ok(Ok(false));
+      }
+      let mut binding = List.new();
+      binding.push(Value.StrVal(mail_id.clone()));
+      binding.push(Value.IntVal(job_id));
+      let _ = rel_insert(&database, &mut tx, &"raven_queue_owners", &binding)?;
+    }
+  }
+  let allowed = (next == 1 && (status == 0 || status == 4)) || (next == 4 && status == 1) || (next == 5 && (status == 1 || status == 4)) || (next == 3 && status == 1);
+  if !allowed {
+    return Ok(Ok(false));
+  }
+  let mut reason = code;
+  if next == 5 && status == 4 {
+    reason = read_int(&row, 8)?;
+  }
+  return Ok(transition_in_tx(&database, &mut tx, &mail_id, now, status, next, reason)?.map(|ignored| true));
+}
+
+fn queue_transition(store: &mut SendRecords, mail_id: &String, job_id: Int, now: Int, next: Int, code: Int) -> Result<Bool, SendRecordError>
+  intent "キュー所有権の照合と記録の更新を同じトランザクションで行う。"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_time(now) {
+    return Err(SendRecordError.InvalidTime);
+  }
+  let mut tx = start(&mut store)?;
+  let outcome = queue_transition_in_tx(&store.database, &mut tx, &mail_id, job_id, now, next, code);
+  return settle(&mut store, &mut tx, outcome)?;
+}
+
+fn admit_job_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, key: &Bytes, hashes: &Bytes, job_id: Int, now: Int) -> Result<Result<Bool, SendRecordError>, DbError>
+  intent "受付・配送権取得と中断検知を単一のトランザクションで行う。"
+  requires none
+  ensures none
+  effects fs
+{
+  match accept_in_tx(&database, &mut tx, &mail_id, &key, &hashes, now)? {
+    Acceptance.Duplicate(record) => {
+      if record.mail_id != mail_id {
+        return Ok(Ok(false));
+      }
+    }
+    Acceptance.Accepted(_) => {}
+  }
+  // 既に同じジョブが Sending なら受理状況は不明なので、再送せず終了する。
+  return match queue_transition_in_tx(&database, &mut tx, &mail_id, job_id, now, 1, -1)? {
+    Ok(true) => Ok(Ok(true)),
+    Ok(false) => Ok(queue_transition_in_tx(&database, &mut tx, &mail_id, job_id, now, 3, 0)?.map(|updated| false)),
+    Err(error) => Ok(Err(error)),
+  };
+}
+
+pub fn admit_job(store: &mut SendRecords, mail_id: &String, idempotency_key: &Option<String>, msg: &EmailMessage, job_id: Int, now: Int) -> Result<Bool, SendRecordError>
+  intent "依頼を検証し、新規または安全に再試行できるジョブに送信権を与える。"
+  requires none
+  ensures none
+  effects fs
+{
+  let key = validated_key(&mail_id, &idempotency_key, &msg, now)?;
+  let hashes = hash_recipients(&msg);
+  let mut tx = start(&mut store)?;
+  let outcome = admit_job_in_tx(&store.database, &mut tx, &mail_id, &key, &hashes, job_id, now);
+  return settle(&mut store, &mut tx, outcome)?;
+}
+
+pub fn schedule_retry(store: &mut SendRecords, mail_id: &String, job_id: Int, code: Int, now: Int) -> Result<Bool, SendRecordError>
+  intent "SMTP が受理していないことが明確な場合だけ再送を許可する。"
+  requires none
+  ensures none
+  effects fs
+{
+  if code != 0 && (code < 400 || code >= 500) {
+    return Err(SendRecordError.InvalidCode);
+  }
+  return queue_transition(&mut store, &mail_id, job_id, now, 4, code);
+}
+
+fn dead_letter_in_tx(database: &Database, tx: &mut Tx, job_id: Int, now: Int) -> Result<Result<Bool, SendRecordError>, DbError>
+  intent "Herald のジョブ ID から未完了の送信記録を特定し、配信不能にする。"
+  requires none
+  ensures none
+  effects fs
+{
+  let bound = Some(Value.IntVal(job_id));
+  let owners = rel_scan_index(&database, &mut tx, &"raven_queue_job", &bound, &bound, &ScanOrder.Asc, 1)?;
+  return match owners.get(0) {
+    Some(owner) => queue_transition_in_tx(&database, &mut tx, &read_str(&owner, 0)?, job_id, now, 5, 0),
+    None => Ok(Ok(false)),
+  };
+}
+
+pub fn mark_dead_lettered(store: &mut SendRecords, job_id: Int, now: Int) -> Result<Bool, SendRecordError>
+  intent "確認済みの DLQ 移送を送信記録へ反映する。"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_time(now) {
+    return Err(SendRecordError.InvalidTime);
+  }
+  let mut tx = start(&mut store)?;
+  let outcome = dead_letter_in_tx(&store.database, &mut tx, job_id, now);
+  return settle(&mut store, &mut tx, outcome)?;
+}
+
+fn reject_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, key: &Bytes, now: Int) -> Result<Bool, DbError>
+  intent "既存記録を上書きせず、有効な ID を持つ不正メールを即時完了にする。"
+  requires none
+  ensures none
+  effects fs
+{
+  if lookup_in_tx(&database, &mut tx, &mail_id)?.is_some() {
+    return Ok(false);
+  }
+  match accept_in_tx(&database, &mut tx, &mail_id, &key, &Bytes.new(), now)? {
+    Acceptance.Accepted(_) => {
+      let transition_result = transition_in_tx(&database, &mut tx, &mail_id, now, 0, 3, 0)?;
+      return Ok(transition_result.is_ok());
+    }
+    Acceptance.Duplicate(_) => {
+      return Ok(false);
+    }
+  }
+}
+
+pub fn record_rejected(store: &mut SendRecords, mail_id: &String, idempotency_key: &Option<String>, now: Int) -> Result<Bool, SendRecordError>
+  intent "送信できない封筒の ID と終了状態だけを原子的に記録する。"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_mail_id(&mail_id) {
+    return Ok(false);
+  }
+  if !valid_time(now) {
+    return Err(SendRecordError.InvalidTime);
+  }
+  let key = idempotency_key.clone().unwrap_or(mail_id.clone());
+  let mut tx = start(&mut store)?;
+  let outcome = reject_in_tx(&store.database, &mut tx, &mail_id, &sha256(&key.as_bytes()), now);
   return settle(&mut store, &mut tx, outcome);
 }

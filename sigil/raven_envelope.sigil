@@ -1,0 +1,200 @@
+module raven_envelope
+  targets server
+  trust none
+
+use raven_limits.max_envelope_bytes;
+use raven_message.Attachment;
+use raven_message.EmailMessage;
+
+pub enum EnvelopeError {
+  Invalid,
+}
+
+pub struct Envelope {
+  nodes: List<JsonNode>,
+  fields: List<JsonField>,
+  mail_id: String,
+  idempotency_key: Option<String>,
+}
+
+fn field(nodes: &List<JsonNode>, fields: &List<JsonField>, name: &String) -> Option<JsonNode>
+  intent "JSON オブジェクトの指定フィールドを取得する。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(entry) => {
+        if entry.name() == name {
+          return nodes.get(entry.index()).map(|node| node.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn optional_string(value: Option<JsonNode>) -> Result<Option<String>, EnvelopeError>
+  intent "省略と null は未設定として扱い、文字列以外の型を拒否する。"
+  requires none
+  ensures none
+  effects none
+{
+  return match value {
+    None => Ok(None),
+    Some(node) => match node {
+      JsonNode.Null => Ok(None),
+      JsonNode.Str(text) => Ok(Some(text.clone())),
+      _ => Err(EnvelopeError.Invalid),
+    },
+  };
+}
+
+fn required_string(value: Option<JsonNode>) -> Result<String, EnvelopeError>
+  intent "必須フィールドが文字列であることを確認する。"
+  requires none
+  ensures none
+  effects none
+{
+  return match optional_string(value)? {
+    Some(text) => Ok(text),
+    None => Err(EnvelopeError.Invalid),
+  };
+}
+
+fn array(value: Option<JsonNode>) -> Result<List<Int>, EnvelopeError>
+  intent "省略可能な配列の各要素への参照を取得する。"
+  requires none
+  ensures none
+  effects none
+{
+  return match value {
+    None => Ok(List.new()),
+    Some(node) => match node {
+      JsonNode.Array(items) => Ok(items.clone()),
+      _ => Err(EnvelopeError.Invalid),
+    },
+  };
+}
+
+pub fn parse_envelope(payload: &Bytes) -> Result<Envelope, EnvelopeError>
+  intent "生の JSON 封筒の上限を適用し、送信 ID と冪等キーを読み出す。"
+  requires none
+  ensures none
+  effects none
+{
+  if payload.byte_len() > max_envelope_bytes() {
+    return Err(EnvelopeError.Invalid);
+  }
+  let document = json.parse(&payload).map_err(|ignored| EnvelopeError.Invalid)?;
+  let nodes = document.nodes();
+  match nodes.get(document.root()) {
+    Some(root) => {
+      match root {
+        JsonNode.Object(fields) => {
+          let mail_id = required_string(field(&nodes, &fields, &"mail_id"))?;
+          let key = optional_string(field(&nodes, &fields, &"idempotency_key"))?;
+          return Ok(Envelope { fields: fields.clone(), nodes: nodes, mail_id: mail_id, idempotency_key: key });
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  return Err(EnvelopeError.Invalid);
+}
+
+fn recipients(message: &mut EmailMessage, envelope: &Envelope, name: &String) -> Result<Bool, EnvelopeError>
+  intent "To、Cc、Bcc の配列をメッセージに移す。"
+  requires none
+  ensures none
+  effects none
+{
+  let items = array(field(&envelope.nodes, &envelope.fields, &name))?;
+  let mut i = 0;
+  while i < items.len() {
+    let address = required_string(envelope.nodes.get(items.get(i).map(|item| item + 0).unwrap_or(-1)).map(|node| node.clone()))?;
+    if name == "to" {
+      message.add_to(address);
+    } else if name == "cc" {
+      message.add_cc(address);
+    } else {
+      message.add_bcc(address);
+    }
+    i = i + 1;
+  }
+  return Ok(true);
+}
+
+fn attachment(nodes: &List<JsonNode>, index: Int) -> Result<Attachment, EnvelopeError>
+  intent "添付ファイルの必須フィールドを読み出す。"
+  requires none
+  ensures none
+  effects none
+{
+  match nodes.get(index) {
+    Some(node) => {
+      match node {
+        JsonNode.Object(fields) => {
+          return Ok(Attachment.new(required_string(field(&nodes, &fields, &"name"))?, required_string(field(&nodes, &fields, &"content_type"))?, required_string(field(&nodes, &fields, &"data_base64"))?));
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  return Err(EnvelopeError.Invalid);
+}
+
+pub fn decode_message(envelope: &Envelope) -> Result<EmailMessage, EnvelopeError>
+  intent "キューの JSON フィールドを Raven のメール型へ変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut message = EmailMessage.new(required_string(field(&envelope.nodes, &envelope.fields, &"from"))?, required_string(field(&envelope.nodes, &envelope.fields, &"subject"))?);
+  let _ = recipients(&mut message, &envelope, &"to")?;
+  let _ = recipients(&mut message, &envelope, &"cc")?;
+  let _ = recipients(&mut message, &envelope, &"bcc")?;
+  match optional_string(field(&envelope.nodes, &envelope.fields, &"reply_to"))? {
+    Some(value) => {
+      message.set_reply_to(value);
+    }
+    None => {}
+  }
+  match optional_string(field(&envelope.nodes, &envelope.fields, &"text_body"))? {
+    Some(value) => {
+      message.set_text_body(value);
+    }
+    None => {}
+  }
+  match optional_string(field(&envelope.nodes, &envelope.fields, &"html_body"))? {
+    Some(value) => {
+      message.set_html_body(value);
+    }
+    None => {}
+  }
+  match optional_string(field(&envelope.nodes, &envelope.fields, &"date"))? {
+    Some(value) => {
+      message.set_date(value);
+    }
+    None => {}
+  }
+  match optional_string(field(&envelope.nodes, &envelope.fields, &"message_id"))? {
+    Some(value) => {
+      message.set_message_id(value);
+    }
+    None => {}
+  }
+  let items = array(field(&envelope.nodes, &envelope.fields, &"attachments"))?;
+  let mut i = 0;
+  while i < items.len() {
+    message.add_attachment(attachment(&envelope.nodes, items.get(i).map(|item| item + 0).unwrap_or(-1))?);
+    i = i + 1;
+  }
+  return Ok(message);
+}

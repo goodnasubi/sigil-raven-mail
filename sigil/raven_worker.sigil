@@ -1,0 +1,304 @@
+module raven_worker
+  targets server
+  trust none
+
+use db.error.DbError;
+use herald_persistence.QueueStore;
+use herald_persistence.StoreError;
+use herald_persistence.ack_job;
+use herald_persistence.advance_queue;
+use herald_persistence.dequeue_job;
+use herald_persistence.inspect_job;
+use herald_persistence.nack_job;
+use herald_queue.Delivery;
+use herald_queue.JobState;
+use raven_envelope.Envelope;
+use raven_envelope.decode_message;
+use raven_envelope.parse_envelope;
+use raven_message.EmailMessage;
+use raven_records.SendOutcome;
+use raven_records.SendRecordError;
+use raven_records.SendRecords;
+use raven_records.admit_job;
+use raven_records.finish;
+use raven_records.mark_dead_lettered;
+use raven_records.record_rejected;
+use raven_records.schedule_retry;
+use raven_secret.SmtpSecret;
+use raven_send.utc_seconds;
+use raven_smtp.SmtpConfig;
+use raven_smtp.SmtpError;
+use raven_smtp.SmtpProgress;
+use raven_smtp.connect_smtp_tcp;
+use raven_smtp.execute_smtp_tcp_attempt;
+
+pub enum WorkerError {
+  Queue(StoreError),
+  Records(SendRecordError),
+}
+
+pub enum Work {
+  Idle,
+  Completed,
+  Duplicate,
+  Rejected,
+  RetryScheduled,
+  DeadLettered,
+}
+
+enum Attempt {
+  Complete(SendOutcome),
+  Retry(Int),
+}
+
+pub struct Relay {
+  host: String,
+  port: Int,
+  secret: Option<SmtpSecret>,
+  config: SmtpConfig,
+}
+
+impl Relay {
+  pub fn new(host: String, port: Int, secret: Option<SmtpSecret>, config: SmtpConfig) -> Relay
+    intent "キュー本文と分離された SMTP 中継設定を作る。"
+    requires 1 <= port && port <= 65535
+    ensures none
+    effects none
+  {
+    return Relay { host: host, port: port, secret: secret, config: config };
+  }
+}
+
+pub fn retry_delay(attempt: Int) -> Int
+  intent "Herald の 0 始まりの試行番号を 30 秒から最大 1 時間のバックオフへ変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut seconds = 30;
+  let mut remaining = attempt;
+  while remaining > 0 && seconds < 3600 {
+    seconds = seconds * 2;
+    remaining = remaining - 1;
+  }
+  if seconds > 3600 {
+    return 3600;
+  }
+  return seconds;
+}
+
+fn smtp_attempt(relay: &Relay, message: &EmailMessage) -> Attempt
+  intent "明示的な 4xx または本文送信前の一時的な通信失敗だけを再送可能とする。"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let host = relay.host.clone();
+  let port = relay.port;
+  let connection = task.timeout(15000, || connect_smtp_tcp(&host, port));
+  match connection {
+    Some(connection_result) => {
+      match connection_result {
+        Ok(client) => {
+          let mut connected = client;
+          let mut progress = SmtpProgress.new();
+          return match execute_smtp_tcp_attempt(&mut connected, &message, &relay.secret, &relay.config, &mut progress) {
+            Ok(reply) => Attempt.Complete(SendOutcome.Delivered(reply.status_code)),
+            Err(error) => classify(&error, &progress),
+          };
+        }
+        Err(_) => {}
+      }
+    }
+    None => {}
+  }
+  return Attempt.Retry(0);
+}
+
+fn classify(error: &SmtpError, progress: &SmtpProgress) -> Attempt
+  intent "SMTP 応答の本文を破棄し、再試行の可否を判定する。"
+  requires none
+  ensures none
+  effects none
+{
+  match error {
+    SmtpError.Transient(code, _) => {
+      return Attempt.Retry(code);
+    }
+    SmtpError.Permanent(code, _) => {
+      if code >= 500 && code < 600 {
+        return Attempt.Complete(SendOutcome.Failed(code));
+      }
+    }
+    SmtpError.AuthenticationFailed(_) => {
+      if progress.auth_code >= 500 && progress.auth_code < 600 {
+        return Attempt.Complete(SendOutcome.Failed(progress.auth_code));
+      }
+    }
+    SmtpError.Io(_) => {
+      return classify_network(progress.data_started);
+    }
+    SmtpError.Timeout => {
+      return classify_network(progress.data_started);
+    }
+    SmtpError.ConnectionClosed => {
+      return classify_network(progress.data_started);
+    }
+    _ => {}
+  }
+  return Attempt.Complete(SendOutcome.Failed(0));
+}
+
+fn classify_network(data_started: Bool) -> Attempt
+  intent "本文送信後の応答喪失は結果不明として完了する。"
+  requires none
+  ensures none
+  effects none
+{
+  if data_started {
+    return Attempt.Complete(SendOutcome.Failed(0));
+  }
+  return Attempt.Retry(0);
+}
+
+fn is_dead_lettered(job_state: &JobState) -> Bool
+  intent "Herald のジョブ状態から DLQ 移送を識別する。"
+  requires none
+  ensures none
+  effects none
+{
+  return match job_state {
+    JobState.DeadLettered => true,
+    _ => false,
+  };
+}
+
+pub fn reconcile_dead_letters(queue: &mut QueueStore, records: &mut SendRecords, now: Int) -> Result<Int, WorkerError>
+  intent "期限切れリースと再起動時の DLQ 移送を保存済み送信記録と照合する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = advance_queue(&mut queue, now).map_err(|error| WorkerError.Queue(error))?;
+  let mut i = 0;
+  let mut updated = 0;
+  while i < queue.queue.slots.len() {
+    match queue.queue.slots.get(i) {
+      Some(slot) => {
+        match slot.job {
+          Some(job) => {
+            if is_dead_lettered(&job.state) {
+              if mark_dead_lettered(&mut records, job.id, now).map_err(|error| WorkerError.Records(error))? {
+                updated = updated + 1;
+              }
+            }
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(updated);
+}
+
+fn complete(queue: &mut QueueStore, job: &Delivery, now: Int, outcome: Work) -> Result<Work, WorkerError>
+  intent "Raven 側の記録確定後に Herald のリースを ACK する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = ack_job(&mut queue, now, job.id, &job.lease_token).map_err(|error| WorkerError.Queue(error))?;
+  return Ok(outcome);
+}
+
+fn reject(queue: &mut QueueStore, records: &mut SendRecords, job: &Delivery, envelope: &Envelope, now: Int) -> Result<Work, WorkerError>
+  intent "送信できない封筒を完了として記録し、キューでの再試行を止める。"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = record_rejected(&mut records, &envelope.mail_id, &envelope.idempotency_key, now).map_err(|error| WorkerError.Records(error))?;
+  return complete(&mut queue, &job, now, Work.Rejected);
+}
+
+fn process_delivery(queue: &mut QueueStore, records: &mut SendRecords, job: &Delivery, relay: &Relay, now: Int) -> Result<Work, WorkerError>
+  intent "ジョブを検証し、送信権の確定後に SMTP を一度試行する。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  return match parse_envelope(&job.payload) {
+    Ok(envelope) => match decode_message(&envelope) {
+      Ok(message) => deliver(&mut queue, &mut records, &job, &relay, &envelope, &message, now),
+      Err(_) => reject(&mut queue, &mut records, &job, &envelope, now),
+    },
+    Err(_) => complete(&mut queue, &job, now, Work.Rejected),
+  };
+}
+
+fn deliver(queue: &mut QueueStore, records: &mut SendRecords, job: &Delivery, relay: &Relay, envelope: &Envelope, message: &EmailMessage, now: Int) -> Result<Work, WorkerError>
+  intent "永続送信記録で冪等性を確保してから SMTP 試行を実行する。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  match admit_job(&mut records, &envelope.mail_id, &envelope.idempotency_key, &message, job.id, now) {
+    Ok(true) => {}
+    Ok(false) => {
+      return complete(&mut queue, &job, now, Work.Duplicate);
+    }
+    Err(error) => {
+      return match error {
+        SendRecordError.InvalidMessage(_) => reject(&mut queue, &mut records, &job, &envelope, now),
+        SendRecordError.InvalidMailId => complete(&mut queue, &job, now, Work.Rejected),
+        SendRecordError.Database(DbError.DuplicateKey(_)) => complete(&mut queue, &job, now, Work.Rejected),
+        _ => Err(WorkerError.Records(error)),
+      };
+    }
+  }
+  let attempt = smtp_attempt(&relay, &message);
+  let finished = utc_seconds().map_err(|error| WorkerError.Records(error))?;
+  match attempt {
+    Attempt.Complete(outcome) => {
+      let _ = finish(&mut records, &envelope.mail_id, &outcome, finished).map_err(|error| WorkerError.Records(error))?;
+      return complete(&mut queue, &job, finished, Work.Completed);
+    }
+    Attempt.Retry(code) => {
+      let _ = schedule_retry(&mut records, &envelope.mail_id, job.id, code, finished).map_err(|error| WorkerError.Records(error))?;
+      let _ = nack_job(&mut queue, finished, job.id, &job.lease_token, retry_delay(job.attempt)).map_err(|error| WorkerError.Queue(error))?;
+      match inspect_job(&mut queue, finished, job.id).map_err(|error| WorkerError.Queue(error))? {
+        Some(current) => {
+          if is_dead_lettered(&current.state) {
+            let _ = mark_dead_lettered(&mut records, job.id, finished).map_err(|error| WorkerError.Records(error))?;
+            return Ok(Work.DeadLettered);
+          }
+        }
+        None => {}
+      }
+      return Ok(Work.RetryScheduled);
+    }
+  }
+}
+
+pub fn work_one(queue: &mut QueueStore, records: &mut SendRecords, relay: &Relay, lease_seconds: Int) -> Result<Work, WorkerError>
+  intent "専用の raven.send から 1 件だけ取得し、Herald に ACK または遅延 NACK を返す。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  let now = utc_seconds().map_err(|error| WorkerError.Records(error))?;
+  let recovered = reconcile_dead_letters(&mut queue, &mut records, now)?;
+  match dequeue_job(&mut queue, now, lease_seconds).map_err(|error| WorkerError.Queue(error))? {
+    Some(job) => {
+      return process_delivery(&mut queue, &mut records, &job, &relay, now);
+    }
+    None => {
+      if recovered > 0 {
+        return Ok(Work.DeadLettered);
+      }
+      return Ok(Work.Idle);
+    }
+  }
+}

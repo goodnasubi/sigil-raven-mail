@@ -875,8 +875,34 @@ fn get_first_response(lines: &List<SmtpResponseLine>) -> Result<SmtpResponseLine
   };
 }
 
+pub struct SmtpProgress {
+  data_started: Bool,
+  auth_code: Int,
+}
+
+impl SmtpProgress {
+  pub fn new() -> SmtpProgress
+    intent "本文送信前の状態を作る。"
+    requires none
+    ensures none
+    effects none
+  {
+    return SmtpProgress { data_started: false, auth_code: 0 };
+  }
+}
+
 pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secret: &Option<SmtpSecret>, config: &SmtpConfig) -> Result<SmtpResult, SmtpError>
   intent "実 TCP ソケットを通じて SMTP プロトコル対話を実行する"
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut progress = SmtpProgress.new();
+  return execute_smtp_tcp_attempt(&mut client, &msg, &secret, &config, &mut progress);
+}
+
+pub fn execute_smtp_tcp_attempt(client: &mut TcpClient, msg: &EmailMessage, secret: &Option<SmtpSecret>, config: &SmtpConfig, progress: &mut SmtpProgress) -> Result<SmtpResult, SmtpError>
+  intent "SMTP 対話を実行し、応答喪失時に本文を送信し始めたか判定できるようにする。"
   requires none
   ensures none
   effects clock, net.client, task.spawn, task.suspend
@@ -965,6 +991,7 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
             if a0.code >= 400 && a0.code < 500 {
               return Err(SmtpError.Transient(a0.code, a0.text.clone()));
             }
+            progress.auth_code = a0.code;
             return Err(SmtpError.AuthenticationFailed(a0.text.clone()));
           }
         }
@@ -976,6 +1003,7 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
             if l1.code >= 400 && l1.code < 500 {
               return Err(SmtpError.Transient(l1.code, l1.text.clone()));
             }
+            progress.auth_code = l1.code;
             return Err(SmtpError.AuthenticationFailed(l1.text.clone()));
           }
 
@@ -987,6 +1015,7 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
             if l2.code >= 400 && l2.code < 500 {
               return Err(SmtpError.Transient(l2.code, l2.text.clone()));
             }
+            progress.auth_code = l2.code;
             return Err(SmtpError.AuthenticationFailed(l2.text.clone()));
           }
 
@@ -998,6 +1027,7 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
             if l3.code >= 400 && l3.code < 500 {
               return Err(SmtpError.Transient(l3.code, l3.text.clone()));
             }
+            progress.auth_code = l3.code;
             return Err(SmtpError.AuthenticationFailed(l3.text.clone()));
           }
         }
@@ -1074,6 +1104,7 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
   if config.timeout_seconds > 0 {
     timeout_ms = config.timeout_seconds * 1000;
   }
+  progress.data_started = true;
   let write_opt = task.timeout(timeout_ms, || client.write_all(&full_body));
   match write_opt {
     Some(wres) => {

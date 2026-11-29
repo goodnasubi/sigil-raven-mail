@@ -1,0 +1,287 @@
+module stage3_worker_test
+  targets server
+  trust none
+
+use herald_persistence.close_persistent;
+use herald_persistence.dequeue_job;
+use herald_persistence.enqueue_job;
+use herald_persistence.inspect_job;
+use herald_persistence.nack_job;
+use herald_persistence.open_persistent;
+use herald_queue.JobState;
+use raven_envelope.decode_message;
+use raven_envelope.parse_envelope;
+use raven_records.SendStatus;
+use raven_records.admit_job;
+use raven_records.close_records;
+use raven_records.lookup;
+use raven_records.open_records;
+use raven_records.schedule_retry;
+use raven_send.utc_seconds;
+use raven_smtp.SmtpAuthMechanism;
+use raven_smtp.SmtpConfig;
+use raven_worker.Relay;
+use raven_worker.Work;
+use raven_worker.reconcile_dead_letters;
+use raven_worker.retry_delay;
+use raven_worker.work_one;
+
+fn payload() -> Bytes
+  intent "SMTP モック用の送信依頼。"
+  requires none
+  ensures none
+  effects none
+{
+  return "{\"mail_id\":\"queue-mail\",\"idempotency_key\":\"queue-key\",\"from\":\"sender@example.test\",\"to\":[\"recipient@example.test\"],\"subject\":\"queue test\",\"text_body\":\"hello\"}".as_bytes();
+}
+
+fn timed_retry(dir: &String) -> Result<Int, Int>
+  intent "固定時計で遅延、既定の 3 回再試行、最終 NACK 後の再起動と DLQ 復旧を検証する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let queue_dir = dir.as_bytes().concat(&"-herald".as_bytes()).to_string_utf8().unwrap_or("");
+  let queue_key = "stage3-queue-key".as_bytes();
+  let record_key = "stage3-mail-keys".as_bytes();
+  let mut now = 100;
+  let mut queue = open_persistent(queue_dir.clone(), queue_key.clone(), now).map_err(|error| 10)?;
+  let mut records = open_records(dir.clone(), record_key.clone()).map_err(|error| 11)?;
+  let request = parse_envelope(&payload()).map_err(|error| 12)?;
+  let message = decode_message(&request).map_err(|error| 13)?;
+  let job = enqueue_job(&mut queue, now, payload(), 7, None).map_err(|error| 14)?;
+  if dequeue_job(&mut queue, 106, 15).map_err(|error| 15)?.is_some() {
+    return Ok(16);
+  }
+  now = 107;
+  let mut attempt = 0;
+  while attempt <= 3 {
+    match dequeue_job(&mut queue, now, 15).map_err(|error| 18)? {
+      Some(delivery) => {
+        if delivery.id != job.id || delivery.attempt != attempt {
+          return Ok(19);
+        }
+        if !admit_job(&mut records, &request.mail_id, &request.idempotency_key, &message, delivery.id, now).map_err(|error| 20)? {
+          return Ok(21);
+        }
+        if !schedule_retry(&mut records, &request.mail_id, delivery.id, 451, now).map_err(|error| 22)? {
+          return Ok(23);
+        }
+        if admit_job(&mut records, &request.mail_id, &request.idempotency_key, &message, delivery.id + 1, now).map_err(|error| 24)? {
+          return Ok(25);
+        }
+        let delay = retry_delay(attempt);
+        let _ = nack_job(&mut queue, now, delivery.id, &delivery.lease_token, delay).map_err(|error| 26)?;
+        if attempt < 3 {
+          if dequeue_job(&mut queue, now + delay - 1, 15).map_err(|error| 27)?.is_some() {
+            return Ok(28);
+          }
+          now = now + delay;
+        }
+      }
+      None => {
+        return Ok(29);
+      }
+    }
+    attempt = attempt + 1;
+  }
+  let _ = close_persistent(queue).map_err(|error| 30)?;
+  let _ = close_records(records).map_err(|error| 31)?;
+  let mut recovered_queue = open_persistent(queue_dir, queue_key, now).map_err(|error| 32)?;
+  let mut recovered_records = open_records(dir.clone(), record_key).map_err(|error| 33)?;
+  if reconcile_dead_letters(&mut recovered_queue, &mut recovered_records, now).map_err(|error| 34)? != 1 {
+    return Ok(35);
+  }
+  if reconcile_dead_letters(&mut recovered_queue, &mut recovered_records, now).map_err(|error| 36)? != 0 {
+    return Ok(37);
+  }
+  match lookup(&mut recovered_records, &request.mail_id).map_err(|error| 38)? {
+    Some(record) => {
+      match record.status {
+        SendStatus.DeadLettered => {}
+        _ => {
+          return Ok(39);
+        }
+      }
+      if record.attempts != 4 || record.reason_code.unwrap_or(0) != 451 || record.completed_at.unwrap_or(0) != now {
+        return Ok(40);
+      }
+    }
+    None => {
+      return Ok(41);
+    }
+  }
+  let _ = close_persistent(recovered_queue).map_err(|error| 42)?;
+  let _ = close_records(recovered_records).map_err(|error| 43)?;
+  return Ok(0);
+}
+
+fn live(dir: &String, mode: &String, port: Int) -> Result<Int, Int>
+  intent "実 SMTP と永続 Herald を使い、結果確定と ACK/NACK およびクラッシュ後の再配送を確認する。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  let now = utc_seconds().map_err(|error| 50)?;
+  let mut queue = open_persistent(dir.as_bytes().concat(&"-herald".as_bytes()).to_string_utf8().unwrap_or(""), "stage3-queue-key".as_bytes(), now).map_err(|error| 51)?;
+  let mut records = open_records(dir.clone(), "stage3-mail-keys".as_bytes()).map_err(|error| 52)?;
+  let mut config = SmtpConfig.with_auth(SmtpAuthMechanism.Anonymous, false);
+  config.set_timeout(3);
+  let relay = Relay.new("127.0.0.1", port, None, config);
+  let mut id = 1;
+  if mode != "recover" {
+    let job = enqueue_job(&mut queue, now, payload(), 0, None).map_err(|error| 53)?;
+    id = job.id;
+  }
+  if mode == "final-retry" {
+    // SMTP 呼び出しを伴わないリース失敗を 3 回進め、実ワーカーで最後の 4xx を処理する。
+    let mut attempt = 0;
+    while attempt < 3 {
+      match dequeue_job(&mut queue, now, 120).map_err(|error| 81)? {
+        Some(delivery) => {
+          let _ = nack_job(&mut queue, now, delivery.id, &delivery.lease_token, 0).map_err(|error| 82)?;
+        }
+        None => {
+          return Ok(83);
+        }
+      }
+      attempt = attempt + 1;
+    }
+  }
+  let work = work_one(&mut queue, &mut records, &relay, 120).map_err(|error| 54)?;
+  match work {
+    Work.RetryScheduled => {
+      if mode != "transient" {
+        return Ok(55);
+      }
+      match inspect_job(&mut queue, utc_seconds().map_err(|error| 56)?, id).map_err(|error| 57)? {
+        Some(job) => {
+          match job.state {
+            JobState.Delayed(at) => {
+              if at < now + 30 || job.attempt != 1 {
+                return Ok(58);
+              }
+            }
+            _ => {
+              return Ok(59);
+            }
+          }
+        }
+        None => {
+          return Ok(60);
+        }
+      }
+    }
+    Work.DeadLettered => {
+      if mode != "final-retry" {
+        return Ok(84);
+      }
+      match inspect_job(&mut queue, utc_seconds().map_err(|error| 85)?, id).map_err(|error| 86)? {
+        Some(job) => {
+          match job.state {
+            JobState.DeadLettered => {}
+            _ => {
+              return Ok(87);
+            }
+          }
+        }
+        None => {
+          return Ok(88);
+        }
+      }
+    }
+    Work.Completed => {
+      if mode != "permanent" && mode != "delivered" && mode != "lost-reply" {
+        return Ok(61);
+      }
+    }
+    Work.Duplicate => {
+      if mode != "recover" {
+        return Ok(62);
+      }
+    }
+    _ => {
+      return Ok(63);
+    }
+  }
+  if mode != "transient" && mode != "final-retry" {
+    if inspect_job(&mut queue, utc_seconds().map_err(|error| 64)?, id).map_err(|error| 65)?.is_some() {
+      return Ok(66);
+    }
+  }
+  match lookup(&mut records, &"queue-mail").map_err(|error| 67)? {
+    Some(record) => {
+      let code = record.reason_code.unwrap_or(-1);
+      if record.attempts != 1 {
+        return Ok(68);
+      }
+      match record.status {
+        SendStatus.RetryPending => {
+          if mode != "transient" || code != 451 || record.completed_at.is_some() {
+            return Ok(69);
+          }
+        }
+        SendStatus.DeadLettered => {
+          if mode != "final-retry" || code != 451 || record.completed_at.is_none() {
+            return Ok(89);
+          }
+        }
+        SendStatus.Delivered => {
+          if mode != "delivered" || code != 250 {
+            return Ok(70);
+          }
+          let duplicate = "{\"mail_id\":\"duplicate-mail\",\"idempotency_key\":\"queue-key\",\"from\":\"sender@example.test\",\"to\":[\"recipient@example.test\"],\"subject\":\"duplicate\",\"text_body\":\"hello\"}".as_bytes();
+          let _ = enqueue_job(&mut queue, utc_seconds().map_err(|error| 71)?, duplicate, 0, None).map_err(|error| 72)?;
+          match work_one(&mut queue, &mut records, &relay, 120).map_err(|error| 73)? {
+            Work.Duplicate => {}
+            _ => {
+              return Ok(74);
+            }
+          }
+        }
+        SendStatus.Failed => {
+          if mode == "permanent" {
+            if code != 550 {
+              return Ok(75);
+            }
+          } else if (mode != "recover" && mode != "lost-reply") || code != 0 {
+            return Ok(76);
+          }
+        }
+        _ => {
+          return Ok(77);
+        }
+      }
+    }
+    None => {
+      return Ok(78);
+    }
+  }
+  let _ = close_persistent(queue).map_err(|error| 79)?;
+  let _ = close_records(records).map_err(|error| 80)?;
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "再配送耐性試験を実行し、失敗箇所を番号で返す。"
+  requires none
+  ensures none
+  effects clock, env, fs, net.client, task.spawn, task.suspend
+{
+  let dir = env.get(&"RAVEN_TEST_DB").unwrap_or("");
+  let mode = env.get(&"RAVEN_TEST_MODE").unwrap_or("");
+  let port = env.get(&"RAVEN_TEST_SMTP_PORT").unwrap_or("").parse_int().unwrap_or(0);
+  if retry_delay(0) != 30 || retry_delay(1) != 60 || retry_delay(2) != 120 || retry_delay(50) != 3600 {
+    return 1;
+  }
+  if mode == "" {
+    return match timed_retry(&dir) {
+      Ok(code) => code,
+      Err(code) => code,
+    };
+  }
+  return match live(&dir, &mode, port) {
+    Ok(code) => code,
+    Err(code) => code,
+  };
+}

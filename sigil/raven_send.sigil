@@ -16,7 +16,7 @@ use raven_smtp.SmtpError;
 use raven_smtp.connect_smtp_tcp;
 use raven_smtp.execute_smtp_tcp_dialog;
 
-fn utc_seconds() -> Result<Int, SendRecordError>
+pub fn utc_seconds() -> Result<Int, SendRecordError>
   intent "記録用の UTC Unix 秒を取得する。"
   requires none
   ensures none
