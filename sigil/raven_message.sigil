@@ -306,8 +306,9 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
 
   match msg.message_id {
     Some(mid) => {
-      if mid.byte_len() > 1024 {
-        return Err("Message-ID header exceeds maximum length of 1024 bytes");
+      // 直列化ヘッダー行（"Message-ID: " 12B + mid + CRLF 2B）が SMTP ワイヤ制限（1000 オクテット、CRLF 除き 998 オクテット）を超えないよう 986 バイトに制限
+      if mid.byte_len() > 986 {
+        return Err("Message-ID header exceeds maximum length of 986 bytes");
       }
       let m_bytes = mid.as_bytes();
       match has_injection_control_char(&m_bytes) {
