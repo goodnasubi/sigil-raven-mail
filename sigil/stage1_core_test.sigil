@@ -855,6 +855,147 @@ fn test_codex_review_fixes() -> Int
 }
 
 // -----------------------------------------------------------------------------
+// 7. Codex Cloud 再レビュー指摘 3 件（本文改行正規化・Base64転送符号化・RCPT TO 251受容）の検証テスト
+// -----------------------------------------------------------------------------
+
+fn concat2(a: &String, b: &String) -> String
+  intent "2つの文字列を連結する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = a.as_bytes();
+  bytes.extend(&b.as_bytes());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
+fn bytes_contains(haystack: &Bytes, needle: &Bytes) -> Bool
+  intent "バイト列 haystack 内に needle が含まれているかを判定する"
+  requires none
+  ensures none
+  effects none
+{
+  let hlen = haystack.byte_len();
+  let nlen = needle.byte_len();
+  if nlen > hlen {
+    return false;
+  }
+  let mut i = 0;
+  while i <= hlen - nlen {
+    let mut match_ok = true;
+    let mut j = 0;
+    while j < nlen {
+      let b1 = haystack.get(i + j).unwrap_or(0);
+      let b2 = needle.get(j).unwrap_or(0);
+      if b1 != b2 {
+        match_ok = false;
+      }
+      j = j + 1;
+    }
+    if match_ok {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn test_codex_rereview_fixes() -> Int
+  intent "Codex Cloud 再レビュー指摘（本文CRLF正規化・Base64転送符号化・RCPT TO 251受容）を検証する"
+  requires none
+  ensures none
+  effects none
+{
+  // 1. 長大行（1200文字）本文の Base64 転送符号化と行長制限（1000オクテット未満、76文字折り返し）検証
+  let mut long_body = "";
+  let mut i = 0;
+  while i < 120 {
+    long_body = concat2(&long_body, &"0123456789");
+    i = i + 1;
+  }
+
+  let mut long_msg = EmailMessage.new("alice@example.com", "Long Body Test");
+  long_msg.add_to("bob@example.com");
+  long_msg.set_text_body(long_body);
+
+  let date_str = "Sun, 29 Nov 2026 16:00:00 +0900";
+  let mid_str = "<raven-test-001@sigil.local>";
+  let payload_bytes = format_rfc5322_payload(&long_msg, &date_str, &mid_str);
+
+  // Content-Transfer-Encoding: base64 がヘッダーに含まれることの確認
+  let cte_needle = "Content-Transfer-Encoding: base64\r\n".as_bytes();
+  if !bytes_contains(&payload_bytes, &cte_needle) {
+    return 801;
+  }
+
+  // 各行のバイト長が 1000 オクテット未満（76文字折り返しにより 80 オクテット以下）であることの確認
+  let mut current_line_len = 0;
+  let mut max_line_len = 0;
+  let mut pi = 0;
+  let plen = payload_bytes.byte_len();
+  while pi < plen {
+    let b = payload_bytes.get(pi).unwrap_or(0);
+    if b == 10 {  // LF
+      if current_line_len > max_line_len {
+        max_line_len = current_line_len;
+      }
+      current_line_len = 0;
+    } else {
+      current_line_len = current_line_len + 1;
+    }
+    pi = pi + 1;
+  }
+  if max_line_len > 998 {
+    return 802;
+  }
+  if max_line_len > 80 {
+    return 803;
+  }
+
+  // 2. 本文の LF 改行が直列化前に CRLF に正規化されて Base64 符号化されていることの検証
+  let mut lf_msg = EmailMessage.new("alice@example.com", "LF Normalization Test");
+  lf_msg.add_to("bob@example.com");
+  lf_msg.set_text_body("hello\nworld");
+
+  let lf_payload = format_rfc5322_payload(&lf_msg, &date_str, &mid_str);
+  // "hello\r\nworld" の Base64 は "aGVsbG8NCndvcmxk"
+  let crlf_b64 = "aGVsbG8NCndvcmxk".as_bytes();
+  if !bytes_contains(&lf_payload, &crlf_b64) {
+    return 804;
+  }
+  // ベア LF のままの Base64 "aGVsbG8Kd29ybGQ=" は含まれていないこと
+  let bare_lf_b64 = "aGVsbG8Kd29ybGQ=".as_bytes();
+  if bytes_contains(&lf_payload, &bare_lf_b64) {
+    return 805;
+  }
+
+  // 3. RCPT TO 251（User not local; will forward）応答の受容検証
+  let mut forward_msg = EmailMessage.new("sender@example.com", "Forwarding Test");
+  forward_msg.add_to("recipient@example.com");
+  forward_msg.set_text_body("Testing 251 forwarding");
+
+  let mut forward_server = MockSmtpServer.new();
+  forward_server.set_rcpt_code(251);
+
+  let forward_config = SmtpConfig.default();
+  let opt_none = None;
+  let forward_res = execute_smtp_dialog(&forward_msg, &opt_none, &forward_config, &mut forward_server);
+
+  match forward_res {
+    Ok(status) => {
+      if status.recipients_accepted != 1 {
+        return 806;
+      }
+    }
+    Err(_) => {
+      return 807;
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------------------------------------------------------
 // メイン関数（第1段の全テストを実行）
 // -----------------------------------------------------------------------------
 
@@ -892,6 +1033,11 @@ pub fn main() -> Int
   let res6 = test_codex_review_fixes();
   if res6 != 0 {
     return res6;
+  }
+
+  let res7 = test_codex_rereview_fixes();
+  if res7 != 0 {
+    return res7;
   }
 
   return 0;

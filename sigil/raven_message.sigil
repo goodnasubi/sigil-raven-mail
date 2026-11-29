@@ -444,6 +444,74 @@ fn push_joined_addresses(out: &mut Bytes, header: &String, list: &List<String>)
   out.extend(&"\r\n".as_bytes());
 }
 
+pub fn normalize_crlf(text: &String) -> Bytes
+  intent "テキスト内の改行を CRLF（\\r\\n）に正規化する"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = text.as_bytes();
+  let len = bytes.byte_len();
+  let mut out = Bytes.new();
+  let mut i = 0;
+
+  while i < len {
+    let b = bytes.get(i).unwrap_or(0);
+    if b == 13 {  // '\r'
+      out.push(13);
+      if i + 1 < len && bytes.get(i + 1).unwrap_or(0) == 10 {
+        out.push(10);
+        i = i + 1;
+      } else {
+        out.push(10);
+      }
+    } else if b == 10 {  // '\n' (bare LF)
+      out.push(13);
+      out.push(10);
+    } else {
+      out.push(b);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn encode_base64(data: &Bytes) -> Bytes
+  intent "バイト列を標準 RFC 4648 Base64 に変換する"
+  requires none
+  ensures none
+  effects none
+{
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
+  let mut output = Bytes.new();
+  let mut i = 0;
+  let len = data.byte_len();
+
+  while i < len {
+    let a = data.get(i).unwrap_or(0);
+    let b = data.get(i + 1).unwrap_or(0);
+    let c = data.get(i + 2).unwrap_or(0);
+
+    output.push(alphabet.get(a >> 2).unwrap_or(0));
+    output.push(alphabet.get((a & 3) << 4 | b >> 4).unwrap_or(0));
+
+    if i + 1 < len {
+      output.push(alphabet.get((b & 15) << 2 | c >> 6).unwrap_or(0));
+    } else {
+      output.push(61);  // '='
+    }
+
+    if i + 2 < len {
+      output.push(alphabet.get(c & 63).unwrap_or(0));
+    } else {
+      output.push(61);  // '='
+    }
+
+    i = i + 3;
+  }
+  return output;
+}
+
 pub fn wrap_base64_crlf(data: &String, max_line_len: Int) -> Bytes
   intent "Base64 文字列を指定文字数（76文字）ごとに CRLF で折り返したバイト列を生成する"
   requires max_line_len > 0
@@ -474,6 +542,81 @@ pub fn wrap_base64_crlf(data: &String, max_line_len: Int) -> Bytes
     out.push(10);
   }
   return out;
+}
+
+pub fn encode_body_base64(body: &String) -> Bytes
+  intent "本文の改行を CRLF に正規化し、Base64 で符号化して 76 文字ごとの CRLF に折り返す"
+  requires none
+  ensures none
+  effects none
+{
+  let crlf_bytes = normalize_crlf(&body);
+  let b64_bytes = encode_base64(&crlf_bytes);
+  let b64_str = match b64_bytes.to_string_utf8() {
+    Ok(s) => s,
+    Err(_) => "",
+  };
+  return wrap_base64_crlf(&b64_str, 76);
+}
+
+fn write_body_part(out: &mut Bytes, content_type: &String, body: &String)
+  intent "本文パートのヘッダー（Content-Type および Content-Transfer-Encoding: base64）と正規化符号化された本文を出力する"
+  requires none
+  ensures none
+  effects none
+{
+  out.extend(&"Content-Type: ".as_bytes());
+  out.extend(&content_type.as_bytes());
+  out.extend(&"\r\nContent-Transfer-Encoding: base64\r\n\r\n".as_bytes());
+  let enc = encode_body_base64(&body);
+  out.extend(&enc);
+  if enc.byte_len() == 0 {
+    out.extend(&"\r\n".as_bytes());
+  }
+}
+
+fn write_message_bodies(out: &mut Bytes, msg: &EmailMessage, alt_boundary: &String)
+  intent "メールメッセージの本文部（text/html の alternative または単体）を出力する"
+  requires none
+  ensures none
+  effects none
+{
+  match msg.html_body {
+    Some(h) => {
+      match msg.text_body {
+        Some(t) => {
+          out.extend(&"Content-Type: multipart/alternative; boundary=\"".as_bytes());
+          out.extend(&alt_boundary.as_bytes());
+          out.extend(&"\"\r\n\r\n".as_bytes());
+
+          out.extend(&"--".as_bytes());
+          out.extend(&alt_boundary.as_bytes());
+          out.extend(&"\r\n".as_bytes());
+          write_body_part(&mut out, &"text/plain; charset=UTF-8", &t);
+
+          out.extend(&"--".as_bytes());
+          out.extend(&alt_boundary.as_bytes());
+          out.extend(&"\r\n".as_bytes());
+          write_body_part(&mut out, &"text/html; charset=UTF-8", &h);
+
+          out.extend(&"--".as_bytes());
+          out.extend(&alt_boundary.as_bytes());
+          out.extend(&"--\r\n".as_bytes());
+        }
+        None => {
+          write_body_part(&mut out, &"text/html; charset=UTF-8", &h);
+        }
+      }
+    }
+    None => {
+      match msg.text_body {
+        Some(t) => {
+          write_body_part(&mut out, &"text/plain; charset=UTF-8", &t);
+        }
+        None => {}
+      }
+    }
+  }
 }
 
 pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id: &String) -> Bytes
@@ -538,46 +681,7 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
     out.extend(&"--".as_bytes());
     out.extend(&mixed_boundary.as_bytes());
     out.extend(&"\r\n".as_bytes());
-
-    match msg.html_body {
-      Some(h) => {
-        match msg.text_body {
-          Some(t) => {
-            // text と html の両方がある場合は内部で multipart/alternative
-            out.extend(&"Content-Type: multipart/alternative; boundary=\"".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"\"\r\n\r\n".as_bytes());
-
-            out.extend(&"--".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&t.as_bytes());
-            out.extend(&"\r\n--".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&h.as_bytes());
-            out.extend(&"\r\n--".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"--\r\n".as_bytes());
-          }
-          None => {
-            out.extend(&"Content-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&h.as_bytes());
-            out.extend(&"\r\n".as_bytes());
-          }
-        }
-      }
-      None => {
-        match msg.text_body {
-          Some(t) => {
-            out.extend(&"Content-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&t.as_bytes());
-            out.extend(&"\r\n".as_bytes());
-          }
-          None => {}
-        }
-      }
-    }
+    write_message_bodies(&mut out, &msg, &alt_boundary);
 
     // 添付ファイル部パート
     let mut ai = 0;
@@ -609,44 +713,7 @@ pub fn format_rfc5322_payload(msg: &EmailMessage, date_str: &String, message_id:
     out.extend(&"--\r\n".as_bytes());
   } else {
     // 添付なし
-    match msg.html_body {
-      Some(h) => {
-        match msg.text_body {
-          Some(t) => {
-            out.extend(&"Content-Type: multipart/alternative; boundary=\"".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"\"\r\n\r\n".as_bytes());
-
-            out.extend(&"--".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&t.as_bytes());
-            out.extend(&"\r\n--".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&h.as_bytes());
-            out.extend(&"\r\n--".as_bytes());
-            out.extend(&alt_boundary.as_bytes());
-            out.extend(&"--\r\n".as_bytes());
-          }
-          None => {
-            out.extend(&"Content-Type: text/html; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&h.as_bytes());
-            out.extend(&"\r\n".as_bytes());
-          }
-        }
-      }
-      None => {
-        match msg.text_body {
-          Some(t) => {
-            out.extend(&"Content-Type: text/plain; charset=UTF-8\r\n\r\n".as_bytes());
-            out.extend(&t.as_bytes());
-            out.extend(&"\r\n".as_bytes());
-          }
-          None => {}
-        }
-      }
-    }
+    write_message_bodies(&mut out, &msg, &alt_boundary);
   }
 
   return out;

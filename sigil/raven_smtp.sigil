@@ -350,6 +350,7 @@ pub struct MockSmtpServer {
   tls_active: Bool,
   authenticated: Bool,
   auth_login_step: Int,
+  rcpt_code: Int,
 }
 
 impl MockSmtpServer {
@@ -359,7 +360,16 @@ impl MockSmtpServer {
     ensures none
     effects none
   {
-    return MockSmtpServer { received_commands: List.new(), fail_at_command: "", fail_code: 0, fail_message: "", simulate_timeout: false, simulate_close_at: "", supports_starttls: true, supports_auth_plain: true, supports_auth_login: true, tls_active: false, authenticated: false, auth_login_step: 0 };
+    return MockSmtpServer { received_commands: List.new(), fail_at_command: "", fail_code: 0, fail_message: "", simulate_timeout: false, simulate_close_at: "", supports_starttls: true, supports_auth_plain: true, supports_auth_login: true, tls_active: false, authenticated: false, auth_login_step: 0, rcpt_code: 250 };
+  }
+
+  pub fn set_rcpt_code(self: &mut MockSmtpServer, code: Int)
+    intent "RCPT TO コマンドに対する応答コード（250 または 251 等）を設定する"
+    requires none
+    ensures none
+    effects none
+  {
+    self.rcpt_code = code;
   }
 
   pub fn set_fail(self: &mut MockSmtpServer, cmd_prefix: String, code: Int, msg: String)
@@ -497,6 +507,10 @@ impl MockSmtpServer {
 
     // 6. RCPT TO コマンド
     if starts_with(&cmd_line, &"RCPT TO:") {
+      if self.rcpt_code == 251 {
+        out.push("251 2.1.5 User not local; will forward to <forward@example.com>");
+        return Ok(out);
+      }
       out.push("250 2.1.5 Recipient OK");
       return Ok(out);
     }
@@ -760,7 +774,7 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
         let rcpt_res = server.handle_command(&rcpt_cmd)?;
         let rcpt_line = get_first_line(&rcpt_res)?;
         let rcpt_parsed = parse_smtp_response_line(&rcpt_line)?;
-        if rcpt_parsed.code != 250 {
+        if rcpt_parsed.code != 250 && rcpt_parsed.code != 251 {
           if rcpt_parsed.code >= 400 && rcpt_parsed.code < 500 {
             return Err(SmtpError.Transient(rcpt_parsed.code, rcpt_parsed.text));
           }
@@ -959,7 +973,7 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
         let _ = send_smtp_command_tcp(&mut client, &rcpt_cmd, config.timeout_seconds)?;
         let rcpt_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
         let r0 = get_first_response(&rcpt_lines)?;
-        if r0.code != 250 {
+        if r0.code != 250 && r0.code != 251 {
           if r0.code >= 400 && r0.code < 500 {
             return Err(SmtpError.Transient(r0.code, r0.text.clone()));
           }
