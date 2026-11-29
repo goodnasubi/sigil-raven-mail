@@ -1,0 +1,556 @@
+module raven_records
+  targets server
+  trust none
+
+use db.database.Database;
+use db.database.Tx;
+use db.database.begin_tx;
+use db.database.checkpoint_database;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.database.tx_rollback;
+use db.error.DbError;
+use db.relation.ScanOrder;
+use db.relation.column;
+use db.relation.rel_create_index;
+use db.relation.rel_create_table;
+use db.relation.rel_delete;
+use db.relation.rel_get;
+use db.relation.rel_insert;
+use db.relation.rel_replace;
+use db.relation.rel_scan_index;
+use db.relation.rel_table_exists;
+use db.types.Value;
+use db.types.tag_bytes;
+use db.types.tag_int;
+use db.types.tag_str;
+use raven_message.EmailMessage;
+use raven_message.validate_email_message;
+
+pub enum SendStatus {
+  Queued,
+  Sending,
+  Delivered,
+  Failed,
+}
+
+pub enum SendOutcome {
+  Delivered(Int),
+  Failed(Int),
+}
+
+pub enum Acceptance {
+  Accepted(SendRecord),
+  Duplicate(SendRecord),
+}
+
+pub enum SendRecordError {
+  Database(DbError),
+  InvalidMessage(String),
+  InvalidMailId,
+  InvalidTime,
+  InvalidCode,
+  NotFound,
+  InvalidTransition,
+}
+
+pub struct SendRecord {
+  mail_id: String,
+  recipient_hashes: Bytes,
+  status: SendStatus,
+  attempts: Int,
+  submitted_at: Int,
+  last_attempt_at: Option<Int>,
+  completed_at: Option<Int>,
+  reason_code: Option<Int>,
+}
+
+pub struct SendRecords {
+  database: Database,
+}
+
+pub fn retention_seconds() -> Int
+  intent "保持期間は14日。"
+  requires none
+  ensures none
+  effects none
+{
+  return 1209600;
+}
+
+fn table() -> String
+  intent "送信記録の表名。"
+  requires none
+  ensures none
+  effects none
+{
+  return "raven_send_records";
+}
+
+fn valid_time(now: Int) -> Bool
+  intent "保持期限を計算できる UTC Unix 秒か検証する。"
+  requires none
+  ensures none
+  effects none
+{
+  return now >= 0 && now <= 9223372036853566207;
+}
+
+fn valid_mail_id(mail_id: &String) -> Bool
+  intent "メールアドレスを誤って送信 ID として保存しないよう発行 ID の文字集合を検査する。"
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = mail_id.as_bytes();
+  if bytes.byte_len() == 0 || bytes.byte_len() > 254 {
+    return false;
+  }
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    let b = bytes.get(i).unwrap_or(0);
+    let alphanumeric = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+    if !alphanumeric && b != 45 && b != 95 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn initialize(database: &Database, tx: &mut Tx) -> Result<Bool, DbError>
+  intent "表と両索引を一度だけ同じトランザクションで作成する。"
+  requires none
+  ensures none
+  effects fs
+{
+  if rel_table_exists(&database, &mut tx, &table())? {
+    return Ok(true);
+  }
+  let mut columns = List.new();
+  columns.push(column("mail_id", tag_str()));
+  columns.push(column("dedup_key", tag_bytes()));
+  columns.push(column("recipients", tag_bytes()));
+  columns.push(column("status", tag_int()));
+  columns.push(column("attempts", tag_int()));
+  columns.push(column("submitted_at", tag_int()));
+  columns.push(column("last_attempt_at", tag_int()));
+  columns.push(column("completed_at", tag_int()));
+  columns.push(column("reason_code", tag_int()));
+  columns.push(column("expires_at", tag_int()));
+  let _ = rel_create_table(&database, &mut tx, &table(), &columns, &"mail_id")?;
+  let _ = rel_create_index(&database, &mut tx, &"raven_dedup", &table(), &"dedup_key", true)?;
+  return rel_create_index(&database, &mut tx, &"raven_expiry", &table(), &"expires_at", false);
+}
+
+pub fn open_records(dir: String, db_id: Bytes) -> Result<SendRecords, DbError>
+  intent "専用 DB を排他的に開き、復旧後に送信記録を使えるようにする。"
+  requires none
+  ensures none
+  effects fs
+{
+  if db_id.byte_len() != 16 {
+    return Err(DbError.InvalidSchema("send record DB ID must be 16 bytes"));
+  }
+  let mut database = open_database(dir, db_id)?;
+  match initialize_records(&mut database) {
+    Ok(_) => {
+      return Ok(SendRecords { database: database });
+    }
+    Err(error) => {
+      let _ = close_database(database);
+      return Err(error);
+    }
+  }
+}
+
+fn initialize_records(database: &mut Database) -> Result<Bool, DbError>
+  intent "初期化を確定するか取り消す。"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = begin_tx(&mut database)?;
+  match initialize(&database, &mut tx) {
+    Ok(_) => {
+      return commit(&mut database, &mut tx);
+    }
+    Err(error) => {
+      let _ = tx_rollback(&mut tx, &mut database);
+      return Err(error);
+    }
+  }
+}
+
+pub fn close_records(store: SendRecords) -> Result<Bool, DbError>
+  intent "DB の排他ロックを解放する。"
+  requires none
+  ensures none
+  effects fs
+{
+  return close_database(store.database);
+}
+
+fn commit(database: &mut Database, tx: &mut Tx) -> Result<Bool, DbError>
+  intent "WAL 同期が成功した時点で更新を確定する。"
+  requires none
+  ensures none
+  effects fs
+{
+  match tx_commit(&mut tx, &mut database) {
+    Ok(done) => {
+      return Ok(done);
+    }
+    Err(error) => {
+      let _ = tx_rollback(&mut tx, &mut database);
+      return Err(error);
+    }
+  }
+}
+
+pub fn checkpoint_records(store: &mut SendRecords) -> Result<Bool, DbError>
+  intent "確定済みページを書き出して WAL を切り詰める。"
+  requires none
+  ensures none
+  effects fs
+{
+  return checkpoint_database(&mut store.database);
+}
+
+fn hash_recipients(msg: &EmailMessage) -> Bytes
+  intent "To、Cc、Bcc の順に固定長の SHA-256 値だけを連結する。"
+  requires none
+  ensures none
+  effects none
+{
+  let recipients = msg.all_recipients();
+  let mut hashes = Bytes.new();
+  let mut i = 0;
+  while i < recipients.len() {
+    match recipients.get(i) {
+      Some(address) => {
+        hashes.extend(&sha256(&address.as_bytes()));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return hashes;
+}
+
+fn read_str(row: &List<Value>, index: Int) -> Result<String, DbError>
+  intent "送信記録の列を型検査して読み込む。"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(value) => match value {
+      Value.StrVal(data) => Ok(data.clone()),
+      _ => Err(DbError.Corrupt("invalid send record column type")),
+    },
+    None => Err(DbError.Corrupt("missing send record column")),
+  };
+}
+
+fn read_int(row: &List<Value>, index: Int) -> Result<Int, DbError>
+  intent "送信記録の列を型検査して読み込む。"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(value) => match value {
+      Value.IntVal(data) => Ok(data),
+      _ => Err(DbError.Corrupt("invalid send record column type")),
+    },
+    None => Err(DbError.Corrupt("missing send record column")),
+  };
+}
+
+fn read_bytes(row: &List<Value>, index: Int) -> Result<Bytes, DbError>
+  intent "送信記録の列を型検査して読み込む。"
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(value) => match value {
+      Value.BytesVal(data) => Ok(data.clone()),
+      _ => Err(DbError.Corrupt("invalid send record column type")),
+    },
+    None => Err(DbError.Corrupt("missing send record column")),
+  };
+}
+
+fn optional_int(value: Int) -> Option<Int>
+  intent "未設定列を Option に変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  if value == -1 {
+    return None;
+  }
+  return Some(value);
+}
+
+fn decode(row: &List<Value>) -> Result<SendRecord, DbError>
+  intent "送信記録を公開型に変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  let code = read_int(&row, 3)?;
+  let mut status = SendStatus.Queued;
+  if code == 1 {
+    status = SendStatus.Sending;
+  } else if code == 2 {
+    status = SendStatus.Delivered;
+  } else if code == 3 {
+    status = SendStatus.Failed;
+  } else if code != 0 {
+    return Err(DbError.Corrupt("invalid send record status"));
+  }
+  return Ok(SendRecord { mail_id: read_str(&row, 0)?, recipient_hashes: read_bytes(&row, 2)?, status: status, attempts: read_int(&row, 4)?, submitted_at: read_int(&row, 5)?, last_attempt_at: optional_int(read_int(&row, 6)?), completed_at: optional_int(read_int(&row, 7)?), reason_code: optional_int(read_int(&row, 8)?) });
+}
+
+fn encode(mail_id: &String, key: &Bytes, hashes: &Bytes, status: Int, attempts: Int, submitted: Int, attempted: Int, completed: Int, code: Int, expires: Int) -> List<Value>
+  intent "送信記録を保存用の列に変換する。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut row = List.new();
+  row.push(Value.StrVal(mail_id.clone()));
+  row.push(Value.BytesVal(key.clone()));
+  row.push(Value.BytesVal(hashes.clone()));
+  row.push(Value.IntVal(status));
+  row.push(Value.IntVal(attempts));
+  row.push(Value.IntVal(submitted));
+  row.push(Value.IntVal(attempted));
+  row.push(Value.IntVal(completed));
+  row.push(Value.IntVal(code));
+  row.push(Value.IntVal(expires));
+  return row;
+}
+
+fn accept_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, key: &Bytes, hashes: &Bytes, now: Int) -> Result<Acceptance, DbError>
+  intent "冪等キーの照会と新規登録を直列トランザクションで行う。"
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = purge_in_tx(&database, &mut tx, now)?;
+  let bound = Some(Value.BytesVal(key.clone()));
+  let rows = rel_scan_index(&database, &mut tx, &"raven_dedup", &bound, &bound, &ScanOrder.Asc, 1)?;
+  match rows.get(0) {
+    Some(existing) => {
+      if read_int(&existing, 9)? > now {
+        return Ok(Acceptance.Duplicate(decode(&existing)?));
+      }
+      let _ = rel_delete(&database, &mut tx, &table(), &Value.StrVal(read_str(&existing, 0)?))?;
+    }
+    None => {}
+  }
+  let row = encode(&mail_id, &key, &hashes, 0, 0, now, -1, -1, -1, now + retention_seconds());
+  let _ = rel_insert(&database, &mut tx, &table(), &row)?;
+  return Ok(Acceptance.Accepted(decode(&row)?));
+}
+
+pub fn accept(store: &mut SendRecords, mail_id: &String, idempotency_key: &Option<String>, msg: &EmailMessage, now: Int) -> Result<Acceptance, SendRecordError>
+  intent "送信依頼を検証し、確定した新規記録または既存の状態を返す。"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_mail_id(&mail_id) {
+    return Err(SendRecordError.InvalidMailId);
+  }
+  if !valid_time(now) {
+    return Err(SendRecordError.InvalidTime);
+  }
+  match validate_email_message(&msg) {
+    Err(error) => {
+      return Err(SendRecordError.InvalidMessage(error));
+    }
+    Ok(_) => {}
+  }
+  let effective_key = match idempotency_key {
+    Some(explicit) => explicit.clone(),
+    None => mail_id.clone(),
+  };
+  let key = sha256(&effective_key.as_bytes());
+  let hashes = hash_recipients(&msg);
+  let mut tx = start(&mut store)?;
+  let outcome = accept_in_tx(&store.database, &mut tx, &mail_id, &key, &hashes, now);
+  return settle(&mut store, &mut tx, outcome);
+}
+
+fn start(store: &mut SendRecords) -> Result<Tx, SendRecordError>
+  intent "DB の直列トランザクションを開始する。"
+  requires none
+  ensures none
+  effects fs
+{
+  return match begin_tx(&mut store.database) {
+    Ok(tx) => Ok(tx),
+    Err(error) => Err(SendRecordError.Database(error)),
+  };
+}
+
+fn settle<T>(store: &mut SendRecords, tx: &mut Tx, outcome: Result<T, DbError>) -> Result<T, SendRecordError>
+  intent "コミット完了後にだけ結果を返し、エラー時にロールバックする。"
+  requires none
+  ensures none
+  effects fs
+{
+  match outcome {
+    Ok(value) => {
+      return match commit(&mut store.database, &mut tx) {
+        Ok(_) => Ok(value),
+        Err(error) => Err(SendRecordError.Database(error)),
+      };
+    }
+    Err(error) => {
+      let _ = tx_rollback(&mut tx, &mut store.database);
+      return Err(SendRecordError.Database(error));
+    }
+  }
+}
+
+fn lookup_in_tx(database: &Database, tx: &mut Tx, mail_id: &String) -> Result<Option<SendRecord>, DbError>
+  intent "送信 ID で保存済みの記録を取得する。"
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_get(&database, &mut tx, &table(), &Value.StrVal(mail_id.clone()))? {
+    Some(row) => Ok(Some(decode(&row)?)),
+    None => Ok(None),
+  };
+}
+
+pub fn lookup(store: &mut SendRecords, mail_id: &String) -> Result<Option<SendRecord>, SendRecordError>
+  intent "保存済みの送信状態を送信 ID で取得する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut tx = start(&mut store)?;
+  let outcome = lookup_in_tx(&store.database, &mut tx, &mail_id);
+  return settle(&mut store, &mut tx, outcome);
+}
+
+fn transition_in_tx(database: &Database, tx: &mut Tx, mail_id: &String, now: Int, expected: Int, next: Int, code: Int) -> Result<Result<SendRecord, SendRecordError>, DbError>
+  intent "期待する状態の行だけを更新する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let row = rel_get(&database, &mut tx, &table(), &Value.StrVal(mail_id.clone()))?.unwrap_or(List.new());
+  if row.len() == 0 {
+    return Ok(Err(SendRecordError.NotFound));
+  }
+  if now >= read_int(&row, 9)? || read_int(&row, 3)? != expected {
+    return Ok(Err(SendRecordError.InvalidTransition));
+  }
+  let submitted = read_int(&row, 5)?;
+  let mut attempted = read_int(&row, 6)?;
+  if now < submitted || now < attempted {
+    return Ok(Err(SendRecordError.InvalidTime));
+  }
+  let mut attempts = read_int(&row, 4)?;
+  let mut completed = -1;
+  if next == 1 {
+    attempts = attempts + 1;
+    attempted = now;
+  } else {
+    completed = now;
+  }
+  let updated = encode(&mail_id, &read_bytes(&row, 1)?, &read_bytes(&row, 2)?, next, attempts, submitted, attempted, completed, code, now + retention_seconds());
+  let _ = rel_replace(&database, &mut tx, &table(), &updated)?;
+  return Ok(Ok(decode(&updated)?));
+}
+
+fn transition(store: &mut SendRecords, mail_id: &String, now: Int, expected: Int, next: Int, code: Int) -> Result<SendRecord, SendRecordError>
+  intent "状態更新を原子的に確定する。"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_time(now) {
+    return Err(SendRecordError.InvalidTime);
+  }
+  let mut tx = start(&mut store)?;
+  let outcome = transition_in_tx(&store.database, &mut tx, &mail_id, now, expected, next, code);
+  return settle(&mut store, &mut tx, outcome)?;
+}
+
+pub fn claim(store: &mut SendRecords, mail_id: &String, now: Int) -> Result<SendRecord, SendRecordError>
+  intent "配送前に queued を sending に変更して送信権を取得する。"
+  requires none
+  ensures none
+  effects fs
+{
+  return transition(&mut store, &mail_id, now, 0, 1, -1);
+}
+
+pub fn finish(store: &mut SendRecords, mail_id: &String, outcome: &SendOutcome, now: Int) -> Result<SendRecord, SendRecordError>
+  intent "sending の配送結果を応答コードだけで確定する。"
+  requires none
+  ensures none
+  effects fs
+{
+  match outcome {
+    SendOutcome.Delivered(code) => {
+      if code < 200 || code >= 300 {
+        return Err(SendRecordError.InvalidCode);
+      }
+      return transition(&mut store, &mail_id, now, 1, 2, code);
+    }
+    SendOutcome.Failed(code) => {
+      if code != 0 && (code < 400 || code >= 600) {
+        return Err(SendRecordError.InvalidCode);
+      }
+      return transition(&mut store, &mail_id, now, 1, 3, code);
+    }
+  }
+}
+
+fn purge_in_tx(database: &Database, tx: &mut Tx, now: Int) -> Result<Int, DbError>
+  intent "期限索引から最大32件を削除する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let expired = rel_scan_index(&database, &mut tx, &"raven_expiry", &None, &Some(Value.IntVal(now)), &ScanOrder.Asc, 32)?;
+  let mut count = 0;
+  while count < expired.len() {
+    match expired.get(count) {
+      Some(row) => {
+        let _ = rel_delete(&database, &mut tx, &table(), &Value.StrVal(read_str(&row, 0)?))?;
+      }
+      None => {
+        return Err(DbError.Corrupt("missing expired send record"));
+      }
+    }
+    count = count + 1;
+  }
+  return Ok(count);
+}
+
+pub fn purge_expired(store: &mut SendRecords, now: Int) -> Result<Int, SendRecordError>
+  intent "期限に達した記録を最大32件パージする。"
+  requires none
+  ensures none
+  effects fs
+{
+  if !valid_time(now) {
+    return Err(SendRecordError.InvalidTime);
+  }
+  let mut tx = start(&mut store)?;
+  let outcome = purge_in_tx(&store.database, &mut tx, now);
+  return settle(&mut store, &mut tx, outcome);
+}

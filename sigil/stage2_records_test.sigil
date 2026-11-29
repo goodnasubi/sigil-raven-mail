@@ -1,0 +1,291 @@
+module stage2_records_test
+  targets server
+  trust none
+
+use db.error.DbError;
+use db.error.error_kind_name;
+use raven_message.EmailMessage;
+use raven_records.Acceptance;
+use raven_records.SendOutcome;
+use raven_records.SendRecordError;
+use raven_records.SendRecords;
+use raven_records.SendStatus;
+use raven_records.accept;
+use raven_records.checkpoint_records;
+use raven_records.claim;
+use raven_records.close_records;
+use raven_records.finish;
+use raven_records.lookup;
+use raven_records.open_records;
+use raven_records.purge_expired;
+use raven_records.retention_seconds;
+use raven_send.send_recorded_tcp;
+use raven_smtp.SmtpAuthMechanism;
+use raven_smtp.SmtpConfig;
+
+fn message() -> EmailMessage
+  intent "保存してはいけない内容と To、Cc、Bcc を持つ試験メッセージ。"
+  requires none
+  ensures none
+  effects none
+{
+  let mut msg = EmailMessage.new("sender@example.test", "record-test-private-subject");
+  msg.add_to("record-test-to@example.test");
+  msg.add_cc("record-test-cc@example.test");
+  msg.add_bcc("record-test-bcc@example.test");
+  msg.set_text_body("record-test-private-body");
+  return msg;
+}
+
+fn open(dir: &String) -> Result<SendRecords, SendRecordError>
+  intent "すべての試験プロセスで同じ DB ID を使用する。"
+  requires none
+  ensures none
+  effects fs
+{
+  return match open_records(dir.clone(), "raven-test-db-01".as_bytes()) {
+    Ok(store) => Ok(store),
+    Err(error) => Err(SendRecordError.Database(error)),
+  };
+}
+
+fn close(store: SendRecords) -> Result<Bool, SendRecordError>
+  intent "閉じるときの DB エラーも試験失敗として返す。"
+  requires none
+  ensures none
+  effects fs
+{
+  return match close_records(store) {
+    Ok(done) => Ok(done),
+    Err(error) => Err(SendRecordError.Database(error)),
+  };
+}
+
+fn contract(dir: &String) -> Result<Int, SendRecordError>
+  intent "新規受付、状態遷移、宛先ハッシュ、復旧とパージを検証する。"
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = open(&dir)?;
+  let msg = message();
+  let first_id = "mail-001";
+  let key = Some("record-test-private-key");
+  let never_accepted = EmailMessage.new("sender@example.test", "invalid");
+  match accept(&mut store, &"invalid", &None, &never_accepted, 100) {
+    Err(SendRecordError.InvalidMessage(_)) => {}
+    _ => {
+      return Ok(10);
+    }
+  }
+  match accept(&mut store, &first_id, &key, &msg, 100)? {
+    Acceptance.Accepted(record) => {
+      match record.status {
+        SendStatus.Queued => {}
+        _ => {
+          return Ok(11);
+        }
+      }
+      let mut expected = sha256(&"record-test-to@example.test".as_bytes());
+      expected.extend(&sha256(&"record-test-cc@example.test".as_bytes()));
+      expected.extend(&sha256(&"record-test-bcc@example.test".as_bytes()));
+      if record.recipient_hashes != expected || record.attempts != 0 || record.submitted_at != 100 {
+        return Ok(12);
+      }
+    }
+    _ => {
+      return Ok(13);
+    }
+  }
+  match finish(&mut store, &first_id, &SendOutcome.Delivered(250), 101) {
+    Err(SendRecordError.InvalidTransition) => {}
+    _ => {
+      return Ok(14);
+    }
+  }
+  let sending = claim(&mut store, &first_id, 101)?;
+  match sending.status {
+    SendStatus.Sending => {}
+    _ => {
+      return Ok(15);
+    }
+  }
+  match claim(&mut store, &first_id, 101) {
+    Err(SendRecordError.InvalidTransition) => {}
+    _ => {
+      return Ok(16);
+    }
+  }
+  match accept(&mut store, &"duplicate-while-sending", &key, &msg, 101)? {
+    Acceptance.Duplicate(record) => {
+      match record.status {
+        SendStatus.Sending => {}
+        _ => {
+          return Ok(17);
+        }
+      }
+    }
+    _ => {
+      return Ok(18);
+    }
+  }
+  let delivered = finish(&mut store, &first_id, &SendOutcome.Delivered(250), 102)?;
+  match delivered.status {
+    SendStatus.Delivered => {}
+    _ => {
+      return Ok(19);
+    }
+  }
+  if delivered.attempts != 1 || delivered.last_attempt_at.unwrap_or(-1) != 101 || delivered.completed_at.unwrap_or(-1) != 102 || delivered.reason_code.unwrap_or(0) != 250 {
+    return Ok(20);
+  }
+  let _ = close(store)?;
+
+  let mut reopened = open(&dir)?;
+  match accept(&mut reopened, &"other-mail", &key, &msg, 103)? {
+    Acceptance.Duplicate(record) => {
+      if record.mail_id != first_id || record.reason_code.unwrap_or(0) != 250 {
+        return Ok(21);
+      }
+    }
+    _ => {
+      return Ok(22);
+    }
+  }
+  let expiry = 102 + retention_seconds();
+  if purge_expired(&mut reopened, expiry - 1)? != 0 || purge_expired(&mut reopened, expiry)? != 1 {
+    return Ok(23);
+  }
+  match lookup(&mut reopened, &first_id)? {
+    None => {}
+    _ => {
+      return Ok(24);
+    }
+  }
+  match accept(&mut reopened, &"replacement", &key, &msg, expiry)? {
+    Acceptance.Accepted(_) => {}
+    _ => {
+      return Ok(25);
+    }
+  }
+  let _ = accept(&mut reopened, &"fallback", &None, &msg, expiry)?;
+  let _ = claim(&mut reopened, &"fallback", expiry)?;
+  let failed = finish(&mut reopened, &"fallback", &SendOutcome.Failed(550), expiry)?;
+  match failed.status {
+    SendStatus.Failed => {}
+    _ => {
+      return Ok(26);
+    }
+  }
+  match accept(&mut reopened, &"fallback", &None, &msg, expiry)? {
+    Acceptance.Duplicate(record) => {
+      if record.reason_code.unwrap_or(0) != 550 {
+        return Ok(27);
+      }
+    }
+    _ => {
+      return Ok(28);
+    }
+  }
+  match checkpoint_records(&mut reopened) {
+    Ok(_) => {}
+    Err(err) => {
+      return Err(SendRecordError.Database(err));
+    }
+  }
+  let _ = close(reopened)?;
+  return Ok(0);
+}
+
+fn submit_concurrently(dir: &String, mail_id: &String) -> Result<Int, SendRecordError>
+  intent "別プロセスと競合させ、新規受付の所有者だけが配送を確定する。"
+  requires none
+  ensures none
+  effects clock, fs, task.suspend
+{
+  let mut store = open(&dir)?;
+  // 同時起動した別プロセスが DB の排他ロックに到達できるようにする。
+  task.sleep(100);
+  let mut code = 1;
+  match accept(&mut store, &mail_id, &Some("shared-key"), &message(), 100)? {
+    Acceptance.Accepted(record) => {
+      let _ = claim(&mut store, &record.mail_id, 101)?;
+      let _ = finish(&mut store, &record.mail_id, &SendOutcome.Delivered(250), 102)?;
+    }
+    Acceptance.Duplicate(record) => {
+      if record.attempts != 1 || record.reason_code.unwrap_or(0) != 250 || record.mail_id == mail_id {
+        return Ok(40);
+      }
+      code = 2;
+    }
+  }
+  let _ = close(store)?;
+  return Ok(code);
+}
+
+fn recorded_tcp(dir: &String, port: Int) -> Result<Int, SendRecordError>
+  intent "同一キーの二度目の呼び出しは SMTP 接続せず最初の結果を返す。"
+  requires none
+  ensures none
+  effects clock, fs, net.client, task.spawn, task.suspend
+{
+  let mut store = open(&dir)?;
+  let msg = message();
+  let config = SmtpConfig.with_auth(SmtpAuthMechanism.Plain, false);
+  let key = Some("tcp-key");
+  match send_recorded_tcp(&mut store, &"tcp-first", &key, &msg, &"127.0.0.1", port, &None, &config)? {
+    Acceptance.Accepted(record) => {
+      if record.reason_code.unwrap_or(0) != 250 {
+        return Ok(50);
+      }
+    }
+    _ => {
+      return Ok(51);
+    }
+  }
+  match send_recorded_tcp(&mut store, &"tcp-second", &key, &msg, &"127.0.0.1", port, &None, &config)? {
+    Acceptance.Duplicate(record) => {
+      if record.mail_id != "tcp-first" || record.reason_code.unwrap_or(0) != 250 {
+        return Ok(52);
+      }
+    }
+    _ => {
+      return Ok(53);
+    }
+  }
+  let _ = close(store)?;
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "記録の契約、プロセス間の競合、または実 TCP 送信を検証する。"
+  requires none
+  ensures none
+  effects clock, console, env, fs, net.client, task.spawn, task.suspend
+{
+  let dir = env.get(&"RAVEN_TEST_DB").unwrap_or("");
+  let mail_id = env.get(&"RAVEN_TEST_MAIL_ID").unwrap_or("");
+  let port = env.get(&"RAVEN_TEST_SMTP_PORT").unwrap_or("").parse_int().unwrap_or(0);
+  let outcome = match mail_id.byte_len() > 0 {
+    true => submit_concurrently(&dir, &mail_id),
+    false => match port > 0 {
+      true => recorded_tcp(&dir, port),
+      false => contract(&dir),
+    },
+  };
+  match outcome {
+    Ok(code) => {
+      return code;
+    }
+    Err(SendRecordError.Database(DbError.Busy(_))) => {
+      return 3;
+    }
+    Err(SendRecordError.Database(error)) => {
+      console.log(&error_kind_name(&error));
+      return 90;
+    }
+    Err(_) => {
+      return 91;
+    }
+  }
+}
