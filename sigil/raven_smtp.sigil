@@ -283,8 +283,57 @@ pub fn send_smtp_command_tcp(client: &mut TcpClient, cmd: &String, timeout_secon
   };
 }
 
+fn read_smtp_response_inner(client: &mut TcpClient) -> Result<List<SmtpResponseLine>, SmtpError>
+  intent "TCP ソケットから SMTP 応答ブロック（継続行含む）を受信・パースする（単一ループ）"
+  requires none
+  ensures none
+  effects net.client, task.suspend
+{
+  let mut lines = List.new();
+  let mut cur_line = Bytes.new();
+  let mut done = false;
+
+  while !done {
+    let chunk_res = client.read(1);
+    match chunk_res {
+      Ok(chunk) => {
+        if chunk.byte_len() == 0 {
+          return Err(SmtpError.ConnectionClosed);
+        }
+        let b = chunk.get(0).unwrap_or(0);
+        if b == 10 {  // '\n'
+          let line_str = match cur_line.to_string_utf8() {
+            Ok(s) => s,
+            Err(_) => "",
+          };
+          cur_line = Bytes.new();
+          let parsed = parse_smtp_response_line(&line_str)?;
+          let is_cont = parsed.is_continuation;
+          lines.push(parsed);
+          if lines.len() > 100 {
+            return Err(SmtpError.ProtocolViolation("Too many continuation lines in SMTP response"));
+          }
+          if !is_cont {
+            done = true;
+          }
+        } else if b != 13 {  // '\r' は除外
+          if cur_line.byte_len() >= 4096 {
+            return Err(SmtpError.ProtocolViolation("SMTP response line exceeds maximum length"));
+          }
+          cur_line.push(b);
+        }
+      }
+      Err(_) => {
+        return Err(SmtpError.Io("TCP read failed"));
+      }
+    }
+  }
+
+  return Ok(lines);
+}
+
 pub fn read_smtp_response_tcp(client: &mut TcpClient, timeout_seconds: Int) -> Result<List<SmtpResponseLine>, SmtpError>
-  intent "TCP ソケットから SMTP 応答（継続行を含む完全な応答ブロック）を受信・パースする（タイムアウト適用）"
+  intent "TCP ソケットから SMTP 応答（継続行を含む完全な応答ブロック）を受信・パースする（応答全体の締切を適用）"
   requires none
   ensures none
   effects clock, net.client, task.spawn, task.suspend
@@ -293,48 +342,11 @@ pub fn read_smtp_response_tcp(client: &mut TcpClient, timeout_seconds: Int) -> R
   if timeout_seconds > 0 {
     timeout_ms = timeout_seconds * 1000;
   }
-  let mut lines = List.new();
-  let mut cur_line = Bytes.new();
-  let mut done = false;
-
-  while !done {
-    let read_opt = task.timeout(timeout_ms, || client.read(1));
-    match read_opt {
-      Some(chunk_res) => {
-        match chunk_res {
-          Ok(chunk) => {
-            if chunk.byte_len() == 0 {
-              return Err(SmtpError.ConnectionClosed);
-            }
-            let b = chunk.get(0).unwrap_or(0);
-            if b == 10 {  // '\n'
-              let line_str = match cur_line.to_string_utf8() {
-                Ok(s) => s,
-                Err(_) => "",
-              };
-              cur_line = Bytes.new();
-              let parsed = parse_smtp_response_line(&line_str)?;
-              let is_cont = parsed.is_continuation;
-              lines.push(parsed);
-              if !is_cont {
-                done = true;
-              }
-            } else if b != 13 {  // '\r' は除外
-              cur_line.push(b);
-            }
-          }
-          Err(_) => {
-            return Err(SmtpError.Io("TCP read failed"));
-          }
-        }
-      }
-      None => {
-        return Err(SmtpError.Timeout);
-      }
-    }
-  }
-
-  return Ok(lines);
+  let res_opt = task.timeout(timeout_ms, || read_smtp_response_inner(&mut client));
+  return match res_opt {
+    Some(res) => res,
+    None => Err(SmtpError.Timeout),
+  };
 }
 
 pub struct MockSmtpServer {
@@ -638,6 +650,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
   let first_greet = get_first_line(&greeting_lines)?;
   let greet_parsed = parse_smtp_response_line(&first_greet)?;
   if greet_parsed.code != 220 {
+    if greet_parsed.code >= 400 && greet_parsed.code < 500 {
+      return Err(SmtpError.Transient(greet_parsed.code, greet_parsed.text));
+    }
     return Err(SmtpError.Permanent(greet_parsed.code, greet_parsed.text));
   }
 
@@ -654,6 +669,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
       Some(line) => {
         let resp = parse_smtp_response_line(&line)?;
         if resp.code != 250 {
+          if resp.code >= 400 && resp.code < 500 {
+            return Err(SmtpError.Transient(resp.code, resp.text));
+          }
           return Err(SmtpError.Permanent(resp.code, resp.text));
         }
         let txt = resp.text;
@@ -676,6 +694,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
     let tls_line = get_first_line(&tls_res)?;
     let tls_parsed = parse_smtp_response_line(&tls_line)?;
     if tls_parsed.code != 220 {
+      if tls_parsed.code >= 400 && tls_parsed.code < 500 {
+        return Err(SmtpError.Transient(tls_parsed.code, tls_parsed.text));
+      }
       return Err(SmtpError.Permanent(tls_parsed.code, tls_parsed.text));
     }
 
@@ -687,6 +708,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
         Some(line) => {
           let resp = parse_smtp_response_line(&line)?;
           if resp.code != 250 {
+            if resp.code >= 400 && resp.code < 500 {
+              return Err(SmtpError.Transient(resp.code, resp.text));
+            }
             return Err(SmtpError.Permanent(resp.code, resp.text));
           }
         }
@@ -707,6 +731,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
           let auth_line = get_first_line(&auth_res)?;
           let auth_parsed = parse_smtp_response_line(&auth_line)?;
           if auth_parsed.code != 235 {
+            if auth_parsed.code >= 400 && auth_parsed.code < 500 {
+              return Err(SmtpError.Transient(auth_parsed.code, auth_parsed.text));
+            }
             return Err(SmtpError.AuthenticationFailed(auth_parsed.text));
           }
         }
@@ -715,6 +742,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
           let l1 = get_first_line(&login_res)?;
           let p1 = parse_smtp_response_line(&l1)?;
           if p1.code != 334 {
+            if p1.code >= 400 && p1.code < 500 {
+              return Err(SmtpError.Transient(p1.code, p1.text));
+            }
             return Err(SmtpError.AuthenticationFailed(p1.text));
           }
 
@@ -724,6 +754,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
           let l2 = get_first_line(&u_res)?;
           let p2 = parse_smtp_response_line(&l2)?;
           if p2.code != 334 {
+            if p2.code >= 400 && p2.code < 500 {
+              return Err(SmtpError.Transient(p2.code, p2.text));
+            }
             return Err(SmtpError.AuthenticationFailed(p2.text));
           }
 
@@ -733,6 +766,9 @@ pub fn execute_smtp_dialog(msg: &EmailMessage, secret: &Option<SmtpSecret>, conf
           let l3 = get_first_line(&p_res)?;
           let p3 = parse_smtp_response_line(&l3)?;
           if p3.code != 235 {
+            if p3.code >= 400 && p3.code < 500 {
+              return Err(SmtpError.Transient(p3.code, p3.text));
+            }
             return Err(SmtpError.AuthenticationFailed(p3.text));
           }
         }
@@ -857,6 +893,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
   let greet_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let g0 = get_first_response(&greet_lines)?;
   if g0.code != 220 {
+    if g0.code >= 400 && g0.code < 500 {
+      return Err(SmtpError.Transient(g0.code, g0.text.clone()));
+    }
     return Err(SmtpError.Permanent(g0.code, g0.text.clone()));
   }
 
@@ -866,6 +905,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
   let ehlo_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
   let e0 = get_first_response(&ehlo_lines)?;
   if e0.code != 250 {
+    if e0.code >= 400 && e0.code < 500 {
+      return Err(SmtpError.Transient(e0.code, e0.text.clone()));
+    }
     return Err(SmtpError.Permanent(e0.code, e0.text.clone()));
   }
 
@@ -898,6 +940,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
     let tls_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
     let t0 = get_first_response(&tls_lines)?;
     if t0.code != 220 {
+      if t0.code >= 400 && t0.code < 500 {
+        return Err(SmtpError.Transient(t0.code, t0.text.clone()));
+      }
       return Err(SmtpError.Permanent(t0.code, t0.text.clone()));
     }
     // STARTTLS が成功した後は TLS 暗号化ハンドシェイクを完了する必要がある。
@@ -917,6 +962,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
           let auth_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let a0 = get_first_response(&auth_lines)?;
           if a0.code != 235 {
+            if a0.code >= 400 && a0.code < 500 {
+              return Err(SmtpError.Transient(a0.code, a0.text.clone()));
+            }
             return Err(SmtpError.AuthenticationFailed(a0.text.clone()));
           }
         }
@@ -925,6 +973,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
           let l1_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let l1 = get_first_response(&l1_lines)?;
           if l1.code != 334 {
+            if l1.code >= 400 && l1.code < 500 {
+              return Err(SmtpError.Transient(l1.code, l1.text.clone()));
+            }
             return Err(SmtpError.AuthenticationFailed(l1.text.clone()));
           }
 
@@ -933,6 +984,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
           let l2_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let l2 = get_first_response(&l2_lines)?;
           if l2.code != 334 {
+            if l2.code >= 400 && l2.code < 500 {
+              return Err(SmtpError.Transient(l2.code, l2.text.clone()));
+            }
             return Err(SmtpError.AuthenticationFailed(l2.text.clone()));
           }
 
@@ -941,6 +995,9 @@ pub fn execute_smtp_tcp_dialog(client: &mut TcpClient, msg: &EmailMessage, secre
           let l3_lines = read_smtp_response_tcp(&mut client, config.timeout_seconds)?;
           let l3 = get_first_response(&l3_lines)?;
           if l3.code != 235 {
+            if l3.code >= 400 && l3.code < 500 {
+              return Err(SmtpError.Transient(l3.code, l3.text.clone()));
+            }
             return Err(SmtpError.AuthenticationFailed(l3.text.clone()));
           }
         }

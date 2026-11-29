@@ -287,9 +287,12 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
     }
   }
 
-  // 4b. Date および Message-ID のインジェクション検証（指定されている場合）
+  // 4b. Date および Message-ID のインジェクション検証および上限検査（指定されている場合）
   match msg.date {
     Some(d) => {
+      if d.byte_len() > 256 {
+        return Err("Date header exceeds maximum length of 256 bytes");
+      }
       let d_bytes = d.as_bytes();
       match has_injection_control_char(&d_bytes) {
         Some(_) => {
@@ -303,6 +306,9 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
 
   match msg.message_id {
     Some(mid) => {
+      if mid.byte_len() > 1024 {
+        return Err("Message-ID header exceeds maximum length of 1024 bytes");
+      }
       let m_bytes = mid.as_bytes();
       match has_injection_control_char(&m_bytes) {
         Some(_) => {
@@ -340,16 +346,23 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
   }
 
   let mut total_att_bytes = 0;
+  let mut total_att_metadata_bytes = 0;
   let mut ai = 0;
   while ai < att_count {
     match msg.attachments.get(ai) {
       Some(att) => {
+        if att.name.byte_len() > 1024 {
+          return Err("Attachment name exceeds maximum length of 1024 bytes");
+        }
         let name_bytes = att.name.as_bytes();
         match has_injection_control_char(&name_bytes) {
           Some(_) => {
             return Err("Attachment name contains invalid control characters");
           }
           None => {}
+        }
+        if att.content_type.byte_len() > 256 {
+          return Err("Attachment content_type exceeds maximum length of 256 bytes");
         }
         let ct_bytes = att.content_type.as_bytes();
         match has_injection_control_char(&ct_bytes) {
@@ -363,6 +376,7 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
           return Err("Single attachment exceeds limit of 256 KiB");
         }
         total_att_bytes = total_att_bytes + single_len;
+        total_att_metadata_bytes = total_att_metadata_bytes + att.name.byte_len() + att.content_type.byte_len();
       }
       None => {}
     }
@@ -374,7 +388,28 @@ pub fn validate_email_message(msg: &EmailMessage) -> Result<Bool, String>
   }
 
   // 7. 封筒全体の概算サイズ上限（768 KiB）
-  let mut envelope_bytes = msg.from.byte_len() + msg.subject.byte_len() + total_body_len + total_att_bytes;
+  // From, Subject, 本文, 添付データに加え、Reply-To, Date, Message-ID, 添付メタデータ, 宛先全量を集計
+  let mut envelope_bytes = msg.from.byte_len() + msg.subject.byte_len() + total_body_len + total_att_bytes + total_att_metadata_bytes;
+
+  match msg.reply_to {
+    Some(r) => {
+      envelope_bytes = envelope_bytes + r.byte_len();
+    }
+    None => {}
+  }
+  match msg.date {
+    Some(d) => {
+      envelope_bytes = envelope_bytes + d.byte_len();
+    }
+    None => {}
+  }
+  match msg.message_id {
+    Some(mid) => {
+      envelope_bytes = envelope_bytes + mid.byte_len();
+    }
+    None => {}
+  }
+
   let mut ri = 0;
   while ri < msg.to.len() {
     match msg.to.get(ri) {
