@@ -3,6 +3,7 @@ set -euo pipefail
 
 sigil_sha=7b34fae86e95624e26fb86a4d3c77a0af54a9de6
 sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
+herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
@@ -37,6 +38,13 @@ fi
 test "$(git -C "$db_root" rev-parse HEAD)" = "$sigil_db_sha"
 test -z "$(git -C "$db_root" status --porcelain --untracked-files=all)"
 
+herald_root=${HERALD_SOURCE:-"$scratch/herald"}
+if [[ -z ${HERALD_SOURCE:-} ]]; then
+  fetch_pinned https://github.com/goodnasubi/sigil-herald-queue.git "$herald_sha" "$herald_root"
+fi
+test "$(git -C "$herald_root" rev-parse HEAD)" = "$herald_sha"
+test -z "$(git -C "$herald_root" status --porcelain --untracked-files=all)"
+
 cargo_target=${CARGO_TARGET_DIR:-target}
 if [[ ! -x "$sigil_root/$cargo_target/release/sigil" ]]; then
   cd "$sigil_root"
@@ -52,6 +60,7 @@ mkdir -p "$root"
 cp "$repo_root"/sigil/*.sigil "$root/"
 cp "$repo_root/Sigil.toml" "$root/"
 cp -r "$db_root/db" "$root/"
+cp "$herald_root"/herald_{queue,persistence}.sigil "$root/"
 
 "$sigil" fmt --check "$repo_root"/sigil/*.sigil
 
@@ -115,3 +124,6 @@ result=$(RAVEN_TEST_DB="$scratch/records-smtp" RAVEN_TEST_SMTP_PORT="$(cat "$por
 wait "$server_pid"
 test "$result" = 0
 printf 'Stage 2 recorded TCP send test passed.\n'
+
+run_entry stage3_worker_test "Stage 3 Herald retry and DLQ recovery" "$scratch/worker"
+python3 "$repo_root/tests/stage3_redelivery.py" "$scratch/stage3_worker_test" "$scratch"
