@@ -1,5 +1,12 @@
 # sigil-raven-mail
 
+> **English summary** — A mail delivery component written in Sigil (ADR 0071): mail data types and an SMTP client core with strict limits on recipients, subject, body and attachments.
+>
+> Stage 1 (mail types and SMTP client core) implemented; see the Japanese README for limits and stage status.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 Sigil 言語によるメール配信コンポーネント（ADR 0071: Raven Mail 配信基盤）。
 
 ## 仕様とアーキテクチャ
