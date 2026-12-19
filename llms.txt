@@ -1,0 +1,28 @@
+# sigil-raven-mail
+
+> A mail delivery component written in Sigil (ADR 0071): mail data types and an SMTP client core with strict limits on recipients, subject, body and attachments.
+
+This repository is part of the Sigil family. Sigil is a programming language designed for AI to write and maintain code while humans review only the specification; see https://github.com/goodnasubi/sigil and its llms.txt (https://github.com/goodnasubi/sigil/blob/main/llms.txt). Most documents here are in Japanese; this file is an English, machine-readable entrance. When this file and the Japanese documents disagree, the Japanese documents on the `main` branch are authoritative.
+
+## Status and constraints
+
+Stage 1 (mail types and SMTP client core) implemented; see the Japanese README for limits and stage status.
+
+## Try it
+
+```bash
+git clone https://github.com/goodnasubi/sigil-raven-mail
+cd sigil-raven-mail
+```
+
+Build, test and usage commands are documented in the Japanese README of this repository; follow them exactly rather than guessing. Components written in Sigil need the Sigil toolchain from https://github.com/goodnasubi/sigil (build from source with Cargo).
+
+## Read next
+
+- README.md (Japanese)
+- sigil/
+- docs/
+
+## 日本語の要約
+
+このリポジトリの文書は主に日本語です。詳細は README.md（日本語）を参照してください。このファイルは、AIエージェントと海外の開発者向けの英語の入口です。食い違いがある場合は日本語文書が正です。
